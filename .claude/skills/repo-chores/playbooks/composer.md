@@ -1,0 +1,68 @@
+# Composer playbook (PHP, Laravel)
+
+Loaded for a project with a `composer.json`. A Laravel app usually has a `package.json` too, so load the npm playbook alongside this one.
+
+This playbook is about Composer itself, the packages and the framework. The PHP version is the developer's choice: never push for a PHP upgrade. If the app's PHP is out of security support (`curl -s 'https://www.php.net/releases/active.php' | jq -c '[.[] | keys[]]'` lists the supported branches), one plain line in the report is enough.
+
+**Never read `auth.json`** (in the project, or in `~/.composer/`). It holds credentials for paid packages such as Flux. Composer uses it by itself; you never need to open, print or grep it.
+
+## How the app runs
+
+Composer, artisan and the tests run wherever the app runs, never with the Mac's own PHP: Composer resolves versions against the PHP it runs under, so a Mac with a different PHP picks the wrong ones.
+
+- **`compose.dev.yml` present: bothy** (https://github.com/ohnotnow/bothy). Use `bothy composer ...`, `bothy test --compact`, `bothy assets`. A project with both `compose.dev.yml` and `.lando.yml` is mid-migration: use bothy.
+- **Only `.lando.yml`: lando.** Ask first: "This project looks like it's on lando rather than bothy. Is that right?" If the `bothy-lando-migrate` skill is installed, mention that it can move the project over before the chores. If it stays on lando, use `lando composer ...` and `lando artisan test`.
+- **Neither:** stop and ask how the app runs (Herd, Sail, PHP on the Mac...).
+
+**Never start or stop a stack yourself.** Check it is up (`bothy info`, `lando info`). If it is down, ask the user to start it (`bothy start`, `lando start`). Never wipe or reseed the database (`bothy mfs`, `migrate:fresh` and friends).
+
+## Machine check
+
+None for this playbook: Composer and PHP come from the app's container. If the user also runs Composer on the Mac, `composer --version` should be 2.11.2 or later (the version that brought the cooldown policy).
+
+## Checks
+
+- Composer in the container: `bothy composer --version`. Below 2.11.2 the cooldown setting does nothing. That version comes from the app's base image, not the app, so it is one line in the report, not something to fix here.
+- **The cooldown.** `bothy composer config --list | rg cooldown` should show `[policy.cooldown.period]`. If it is missing, make "add the cooldown" a finding. It goes in the project's own `composer.json`, so it also applies in the container and in CI, which never see the user's Mac settings:
+
+  ```json
+  "config": {
+      "policy": {
+          "cooldown": { "period": "1 day" }
+      }
+  }
+  ```
+
+  When offering it, explain the escape hatch for an urgent fix that can't wait a day: add `--no-cooldown` to that one require or update run, for example `bothy composer update vendor/package --no-cooldown`. It skips only the cooldown, and advisory and malware blocking still apply. (`--no-blocking` turns all of those off: don't suggest it.)
+- vulnerabilities: `bothy composer audit --format=json`
+- outdated direct packages: `bothy composer outdated --direct --format=json`. `--major-only` lists the ones with a new major version.
+- `composer.lock` is committed: `git ls-files composer.lock`
+- `config.allow-plugins` in `composer.json` lists each plugin by name, set to true or false. A bare `"allow-plugins": true` lets any package run plugin code: raise it.
+
+## Raise, don't bump (Composer additions)
+
+On top of the main skill's list:
+
+- **A new major of `laravel/framework`.** Hand over to the `laravel-upgrade` skill if it is installed; otherwise do the main skill's major-version homework.
+- **A new major of `livewire/livewire` or `livewire/flux`.**
+- **A version constraint that blocks an update** (a pin like `"1.2.3"` or `"~1.2.0"` where the rest of the file uses `^`).
+- **A `repositories` entry** pointing anywhere other than Packagist and the Flux repository.
+
+## Applying routine bumps
+
+On the chores branch:
+
+1. `bothy composer update`. This stays within the constraints in `composer.json`, so no majors.
+2. Rebuild the frontend before the tests: `bothy assets` (see the npm playbook). Laravel's tests fail, or pass for the wrong reason, when Vite's build is missing or stale.
+3. `bothy test --compact`. The tests must pass.
+4. `bothy composer audit` again, to confirm it comes back clean.
+5. The browser check below, second pass.
+
+## Browser check
+
+A quick look that the app still works, not a full UI test (that's the developer's job). Load the `playwright-cli` and `playwright-cli-quirks` skills first.
+
+- Pages: every GET route without a parameter, from `bothy artisan route:list --method=GET --json`. Skip routes with `{...}` in the URI unless the seeded data makes one easy to fill in.
+- Log in with the seeded admin account (look in `database/seeders/`, usually `TestDataSeeder`). Use whatever data is there: never reseed.
+- For each page, note the HTTP status, whether it shows a Laravel error page, and any browser console errors.
+- Run it twice: once during the read-only checks, before any change, and again after the bumps. Report only the difference ("same as before", or "these two pages broke"), so a problem that was already there isn't blamed on the bumps.

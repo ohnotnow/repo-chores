@@ -1,6 +1,6 @@
 ---
 name: repo-chores
-description: Routine maintenance for the user's active GitHub repositories (Go first) - language toolchain versions, vulnerable or outdated dependencies, GitHub Actions pins, supply-chain settings, Dependabot alerts and PRs, CHANGELOG and tags. Use when the user asks to do chores, check over their repos, or bump dependencies.
+description: Routine maintenance for the user's active GitHub repositories - language toolchain versions, vulnerable or outdated dependencies, GitHub Actions pins, supply-chain settings, Dependabot alerts and PRs, CHANGELOG and tags. Language-specific steps live in per-ecosystem playbooks. Use when the user asks to do chores, check over their repos, or bump dependencies.
 ---
 
 # Repo chores
@@ -9,17 +9,49 @@ The user maintains a few active GitHub repositories and does not want to merge D
 
 ## Projects
 
-Local project folders are listed in `references/projects.md`, one path per line. If the file is missing or empty, this is probably the first run: stop, ask the user which projects to add, and write them there.
+This skill runs from its own repo: the user clones it, starts Claude in it, and asks for chores. Everything specific to the user lives in the git-ignored `local/` folder at the top of that repo.
+
+Local project folders are listed in `local/projects.md`, one path per line. If the file is missing or empty, this is probably the first run: stop, ask the user which projects to add, and write them there.
+
+A line can carry a note after ` -- `. Notes are the user's known-knowns about that project (a flagged library the code never calls, an odd pin, a quirk of the build). A finding a note covers goes in the report as one line, "ar via syft: 4 advisories, known (see note)", and isn't raised as a question. Everything else, including a new finding in the same project, is handled as normal. Notes are only written or changed when the user asks.
 
 Work through the projects one at a time. Finish (or park) one before starting the next.
+
+## Playbooks
+
+The language-specific steps live in playbooks, one file per ecosystem. The shared ones are in this skill's `playbooks/` folder. Load one for each manifest a project has:
+
+| Manifest | Playbook |
+| --- | --- |
+| `go.mod` | `playbooks/go.md` |
+| `composer.json` | `playbooks/composer.md` |
+
+A project can need more than one. If a project has a manifest with no playbook yet (`composer.json`, `package.json`, `pyproject.toml`...), say so in the report, apply the user's hardening for that tool from their global CLAUDE.md, and do the general steps only.
+
+**Local playbooks.** The user can keep their own in `local/playbooks/` (top of the repo, git-ignored). Read every file there at the start of a run.
+
+- A local playbook with the same name as a shared one (`local/playbooks/go.md`) adds to it. Load both. Where they disagree, the local one wins.
+- A local playbook with a new name adds an ecosystem. Its first lines say which projects it applies to.
+- If a local and a shared playbook contradict each other in a way you can't resolve, don't pick one quietly: it goes in the "To settle" list.
+
+The first line of every project report names the playbooks loaded, local ones marked: `Playbooks: go (+ local go), docker-image (local)`.
 
 ## Principles
 
 - **Bump everything.** Every dependency with a newer version gets bumped, whether or not the vulnerable code is reachable.
 - **Urgency decides when to release, not whether to bump.** A high or critical vulnerability that the code actually reaches means "tag a patch release today". Everything else goes out with the next release.
-- **Routine work in one quiet batch, decisions one at a time.** Patch and minor bumps that pass vet, test and build are reported as a single line. Anything in "Raise, don't bump" below is a separate conversation, with the homework done first.
+- **Settle every finding before changing anything.** After the read-only checks, the user sees every finding in one short list and decides each one: do it now, file it in the project's tracker, or leave it. Only then does a branch get started. Findings go to the user directly, never into another session or a tracker of your own.
+- **Routine work in one quiet batch, decisions one at a time.** Patch and minor bumps that pass the playbook's checks (tests, build, vulnerability scan) are reported as a single line. Anything in "Raise, don't bump" below is a separate conversation, with the homework done first.
 - **Never report a bump you haven't verified locally.**
-- **Git writes belong to the user.** No commit, stash, checkout, branch, tag or push unless the user asks for that specific action. Their setup blocks most git writes anyway.
+- **Prove every change before it merges.** Anything only a release run can prove (workflow and Actions changes) goes in the same release as the rest, never after it. Never change how a project's CI or release works to make up for your own ordering mistakes.
+- **Nothing new at the end.** The closing message only contains things the user has already seen and settled. Mentioning something in passing inside a long reply does not count as raising it. If you find something new while working, stop and raise it on its own, as a question, before going on.
+- **Keep messages short:** what happened, what you are asking, one question.
+- **Changes go on a branch, never straight onto main/master.** The user's flow is: `agent-brancher start` a short-lived branch, commit with `agent-commit`, then `agent-brancher finish` to fast-forward it back. Don't skip the branch because the change looks small.
+- **Other git writes belong to the user.** Apart from `agent-brancher` and `agent-commit`: no raw git commit, stash, checkout, switch, reset, tag or push unless the user asks for that specific action. Their setup blocks most git writes anyway, and `git push` is always denied to you: print the push commands for the user instead.
+
+## Before the projects: the machine
+
+Once per run, before any project, run the "Machine check" section of every playbook the run's projects need. If a tool is behind, stop and ask the user to update it, as the playbook says. Don't start the projects that need it until it is current.
 
 ## Per project
 
@@ -29,114 +61,98 @@ Report the git state first:
 
 - current branch, and the default branch: `gh repo view --json defaultBranchRef --jq .defaultBranchRef.name`
 - uncommitted or untracked files: `git status --short`
-- ahead/behind the default branch: `git rev-list --left-right --count origin/<default>...HEAD` (as of the last fetch - say so)
+- ahead/behind the default branch: run `git fetch origin` first, then `git rev-list --left-right --count origin/<default>...HEAD`. If the fetch isn't possible, give the date of the last one (`stat -f %Sm .git/FETCH_HEAD`) rather than saying "level with origin".
 
-Every check below is read-only and fine to run from any branch. **Changes are only made from a clean working tree on the default branch, or a fresh branch off it.** If that is not the case (a feature branch, uncommitted work, a branch checked out "for some reason"), say so plainly, report only, and let the user decide where changes go.
+Every check below is read-only and fine to run from any branch.
 
-### 2. Toolchain (Go)
+**Uncommitted work on the default branch:** describe it (which files, and what the diff looks like - "go.mod/go.sum only, routine bumps to these modules"), carry on with the read-only checks, and make it the first finding to settle: keep it as part of the chores, or leave it alone? If keep, `agent-brancher start` brings it onto the chores branch. If leave it, report only for this project. Never revert it.
 
-Several versions drift apart independently. Compare each one with the latest release:
+**On any other branch:** report only. It usually means work in progress, and `agent-brancher start` refuses there anyway.
 
-- latest: `curl -s 'https://go.dev/dl/?mode=json' | jq -r '.[0].version'`
-- local: `go version`
-- go.mod: the `go` and `toolchain` lines
-- workflows: `go-version` / `go-version-file` in `.github/workflows/*.yml`
-- Dockerfiles: `FROM golang:...`
-- govulncheck itself: `go version -m $(which govulncheck)` vs `go list -m golang.org/x/vuln@latest`
+### Making changes
 
-Do this before the vulnerability scan. govulncheck checks the standard library against the Go it runs under, so an out-of-date local Go hides real stdlib findings or invents stale ones. If local Go is behind, tell the user to install the new release before trusting step 3.
+Only once every finding is settled (see "Report"), `agent-brancher start chores-<YYYY-MM-DD>` from the default branch. Never reuse a branch name within a run: a second branch the same day is `chores-<YYYY-MM-DD>-2`. Before every edit, check you are still on that branch with a clean or chores-only tree (`git branch --show-current`, `git status --short`). If not, stop and say so.
 
-Release workflows should build with `go-version: stable` (see the golang skill, "Which Go builds the release"). Raising the go.mod `go` directive is a decision, not routine: it forces anyone importing the module onto that version.
+Offer to commit in sensible groups (dependencies, toolchain, Actions, supply-chain settings, CHANGELOG), and only commit once the user says yes, with `agent-commit`, naming each file. When the user is happy, `agent-brancher finish` previews the merge back and prints a token; `finish --yes TOKEN` does it.
 
-### 3. Dependencies (Go)
+### 2. The playbooks
 
-- `go vet ./...`
-- `govulncheck ./...` - reports at symbol level, so it separates "your code calls the vulnerable function" from "the module is required but the bad code is never reached". `-show verbose` lists the unreached ones too.
-- outdated direct dependencies:
-  `go list -u -m -f '{{if and .Update (not .Indirect)}}{{.Path}} {{.Version}} -> {{.Update.Version}}{{end}}' all`
-  plus any indirect module govulncheck flagged.
+For each playbook the project needs, run its toolchain, dependency and supply-chain checks. Its findings go into the same "To settle" list as everything else.
 
-**Severity:** the Go vulnerability database does not record severity. Take the GHSA or CVE alias from govulncheck's output and look it up:
-`gh api /advisories/<GHSA-id> --jq '{severity, cvss: .cvss_severities.cvss_v3.score, summary}'`
+### 3. Raise, don't bump
 
-**Applying routine bumps:** `go get <module>@<version>` for each, then `go mod tidy`, `go vet ./...`, `go test ./...`, `go build ./...`, and `govulncheck ./...` again to confirm it comes back clean.
+Each of these gets its own conversation. Do the homework first so the chat starts from facts, not "there's a new version, want it?". Playbooks add their own items to this list.
 
-### 4. Raise, don't bump
-
-Each of these gets its own conversation. Do the homework first so the chat starts from facts, not "there's a new version, want it?".
-
-- **A major version jump** (`/v1` -> `/v2`, import path changes). Find which symbols the code uses from the old module (grep the imports and call sites), read the new version's release notes, changelog or migration guide, and report what happened to each symbol the code uses. "You use these four functions, two were renamed and one now returns an error."
-- **A reachable high or critical vulnerability.** Show where it is reached (govulncheck gives the call stack, with file:line) and the severity. The decision is whether to fix and tag a patch release now.
-- **A `replace` directive** in go.mod.
-- **A dependency that looks deliberately held back** - a comment next to it, an old pin, an exclude.
-- **A retracted version** (`go list -m -u -retracted all`) or **an archived upstream** (`gh repo view <owner>/<repo> --json isArchived`).
-- **A bump that breaks vet, tests or the build.**
-- **Raising the go.mod `go` directive.**
+- **A major version jump.** Find which functions and classes the code uses from the old version (grep the imports and call sites), read the new version's release notes, changelog or migration guide, and report what happened to each one the code uses. "You use these four functions, two were renamed and one now returns an error."
+- **A reachable high or critical vulnerability.** Show where it is reached (file:line) and the severity. The decision is whether to fix and tag a patch release now.
+- **A dependency that looks deliberately held back** - a comment next to it, an old pin, an exclusion.
+- **An archived upstream** (`gh repo view <owner>/<repo> --json isArchived`).
+- **A bump that breaks the tests or the build.**
 - **Anything else that makes your nose twitch.** Don't assume odd things in the repo are deliberate choices - earlier agents may have made them. Ask.
 
-### 5. GitHub Actions
+### 4. GitHub Actions
 
 Actions should be pinned by commit SHA with the version in a comment: `uses: actions/checkout@<sha> # v4.2.2`. For each action in `.github/workflows/`:
 
 - latest release: `gh api repos/<owner>/<repo>/releases/latest --jq .tag_name`
-- commit SHA for that tag: `gh api repos/<owner>/<repo>/commits/<tag> --jq .sha`
-- known advisories: `gh api '/advisories?ecosystem=actions&affects=<owner>/<repo>' --jq '.[] | {ghsa_id, severity, summary}'`
+- latest release within the current major: `gh api repos/<owner>/<repo>/releases --paginate --jq '.[] | select(.tag_name | startswith("v4.")) | .tag_name' | head -1`
+- commit SHA for a tag: `gh api repos/<owner>/<repo>/commits/<tag> --jq .sha`
+- known advisories: `gh api '/advisories?ecosystem=actions&affects=<owner>/<repo>' --jq '.[] | {ghsa_id, severity, summary}'`. This search ignores the version, so check each hit against the pinned version: `gh api /advisories/<GHSA-id> --jq '.vulnerabilities[] | {vulnerable_version_range, first_patched_version}'`
 
-Bumps within the same major version are routine. A major bump is a decision: read its release notes for breaking changes (runtime changes, renamed inputs). An unpinned action (`@v4`, `@main`) should be pinned; that is routine, but mention it. Flag workflows with no explicit `permissions:` block.
+Bumps within the same major version are routine. A major bump is a decision: read its release notes for breaking changes (runtime changes, renamed inputs). An unpinned action (`@v4`, `@main`) should be pinned; that is routine, but mention it. Flag workflows with no explicit `permissions:` block. Workflow changes are only proven by a release run, so they ship in the same release as the rest.
 
-### 6. Supply-chain settings
+Workflows can also pin tool versions; the playbooks say how to check those.
 
-Go runs no install scripts, and go.sum plus the checksum database do much of the work. Check that:
+### 5. Docker
 
-- `go.sum` is committed: `git ls-files go.sum`
-- nothing weakens verification, in the local env (`go env GOFLAGS GOSUMDB GONOSUMDB GOINSECURE GOPROXY GOPRIVATE`), workflows or Dockerfiles: `GOSUMDB=off`, `GOINSECURE`, `-insecure`, an overly broad `GONOSUMDB`/`GOPRIVATE`
-- CI runs `go mod verify`
-- Dockerfiles pin the base image by digest, and copy go.mod/go.sum and run `go mod download` (and `go mod verify`) before copying the source
+Dockerfiles should pin their base image by digest. The playbooks cover the build steps inside them.
 
-If the repo also has another ecosystem (a `package.json` for a frontend, say), apply the user's npm/uv/composer hardening from their global CLAUDE.md, and make sure builds and Dockerfiles pick those settings up.
+### 6. Dependabot
 
-### 7. Dependabot
-
+- alerts switched on? `gh api -i 'repos/{owner}/{repo}/vulnerability-alerts' | head -1`: 204 means on, 404 off. If off, the alerts call below fails with a 403. Make switching them on a finding, and recommend it unless a project note says otherwise. Once the user agrees: `gh api -X PUT 'repos/{owner}/{repo}/vulnerability-alerts'`.
 - open PRs: `gh pr list --author 'app/dependabot' --state open`
 - open alerts: `gh api 'repos/{owner}/{repo}/dependabot/alerts?state=open' --jq '.[] | {number, package: .dependency.package.name, severity: .security_advisory.severity, summary: .security_advisory.summary}'`
 
-Treat these as a to-do list to cross-check against your own findings. Never merge them. Once your own bump covers a PR it is redundant: offer to close it. If Dependabot and govulncheck disagree about something, mention it.
+Treat these as a to-do list to cross-check against your own findings. Never merge them. Once your own bump covers a PR it is redundant: offer to close it. If Dependabot and a playbook's scanner disagree about something, mention it.
 
-### 8. CHANGELOG and tags
+### 7. CHANGELOG and tags
 
-- latest tag: `git tag --sort=-v:refname | head -1` (plain `git tag` sorts as strings, so v0.9.0 comes after v0.34.0)
-- if there is a CHANGELOG.md, check it has an entry for the latest tag. Use the changelog skill to draft entries.
-- after changes, suggest the next semver tag. Dependency, toolchain and Actions bumps are a patch.
-- offer to push the tag, and also show the commands so the user can do it themselves:
-
-  ```
-  git tag vX.Y.Z
-  git push origin vX.Y.Z
-  ```
+- tags, newest first: `git tag --sort=-v:refname` (plain `git tag` sorts as strings, so v0.9.0 comes after v0.34.0)
+- if there is a CHANGELOG.md, check it has an entry for every tag since the last documented one, not just the newest. Use the changelog skill to draft entries.
+- suggest the next semver tag. Dependency, toolchain and Actions bumps are a patch.
+- the CHANGELOG entry is committed on the chores branch, before `agent-brancher finish`.
 
 ## Report
 
-Keep it short. If everything is clean, say so in a sentence and move on to the next project. Otherwise:
+Keep it short. If everything is clean, say so in a sentence and move on to the next project. Otherwise, every finding goes in one numbered list:
 
 ```
 ## example-cli (Go, CLI)
 
-Branch:       main, clean, level with origin
-Toolchain:    local 1.27.4 = latest. go.mod: go 1.26, toolchain 1.27.1. CI: stable
-Vulns:        1 reachable (GO-2026-1234 in golang.org/x/net, high), 3 in unreached code
-Routine:      7 modules to bump (patch/minor)
-Actions:      actions/checkout v4.2.1 -> v4.2.2; setup-go unpinned
-Supply chain: CI doesn't run go mod verify
-Dependabot:   2 open PRs, both covered by the routine bumps
+Playbooks:  go
+Branch:     main, clean, level with origin (fetched just now)
+Toolchain:  go.mod go 1.26, toolchain 1.27.1; CI stable
+Clean:      supply chain, Dependabot (2 open PRs, both covered by 1)
 
-Decisions:
-1. GO-2026-1234 is reached from cmd/serve.go:88 and rated high. Fix and tag a patch today?
-2. github.com/example/bar has a v2. You use 4 of its functions; 2 changed.
+To settle:
+1. 7 routine module bumps (patch/minor), none raise the go directive.
+2. actions/checkout v4.2.1 -> v4.2.2, and setup-go is unpinned.
+3. CI doesn't run go mod verify.
+4. GO-2026-1234 (golang.org/x/net, high) is reached from cmd/serve.go:88. Fix and tag a patch today?
+5. github.com/example/bar has a v2. You use 4 of its functions; 2 changed.
+
+Do 1-3 now? Then 4 and 5 one at a time.
 ```
 
 Then:
 
-1. Offer to do the routine batch. Run it, verify it, and report the result in a line.
-2. Take the decisions one at a time, as a conversation.
-3. Offer to commit in sensible groups (dependencies, toolchain, Actions, supply-chain settings), only when asked.
-4. CHANGELOG entry and tag, as in step 8.
+1. Settle every finding. Routine items can go in one question; decisions one at a time, as a conversation. Each ends as: do now, file in the project's tracker (only when the user says so), or leave.
+2. Start the branch (see "Making changes"), do the agreed work, verify it, and report the result in a line.
+3. Offer to commit in sensible groups with `agent-commit`, CHANGELOG entry included, then offer `agent-brancher finish`.
+4. Close with one short message: what changed, the suggested tag, and the commands for the user to run, default branch first:
+
+   ```
+   git push origin <default>
+   git tag vX.Y.Z
+   git push origin vX.Y.Z
+   ```
