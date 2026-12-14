@@ -11,10 +11,14 @@ This playbook is about Composer itself, the packages and the framework. The PHP 
 Composer, artisan and the tests run wherever the app runs, never with the Mac's own PHP: Composer resolves versions against the PHP it runs under, so a Mac with a different PHP picks the wrong ones.
 
 - **`compose.dev.yml` present: bothy** (https://github.com/ohnotnow/bothy). Use `bothy composer ...`, `bothy test --compact`, `bothy assets`. A project with both `compose.dev.yml` and `.lando.yml` is mid-migration: use bothy.
-- **Only `.lando.yml`: lando.** Ask first: "This project looks like it's on lando rather than bothy. Is that right?" If the `bothy-lando-migrate` skill is installed, mention that it can move the project over before the chores. If it stays on lando, use `lando composer ...` and `lando artisan test`.
+- **Only `.lando.yml`: lando.** Ask first: "This project looks like it's on lando rather than bothy. Is that right?" If it is, recommend moving it to bothy as its own job, after the chores (the `bothy-lando-migrate` skill does it, if installed): lando's recipe defaults (Node, database) are usually old, and several findings, such as an old `node` service or a PHP mismatch with the image, are better fixed by the move than patched. If it stays on lando, use `lando composer ...` and `lando artisan test`.
 - **Neither:** stop and ask how the app runs (Herd, Sail, PHP on the Mac...).
 
-**Never start or stop a stack yourself.** Check it is up (`bothy info`, `lando info`). If it is down, ask the user to start it (`bothy start`, `lando start`). Never wipe or reseed the database (`bothy mfs`, `migrate:fresh` and friends).
+The commands below are written for bothy. Under lando use `lando composer ...` and `lando artisan ...`; the test and database-reset commands are whatever the `tooling:` section of `.lando.yml` defines (often `lando test` and `lando mfs`).
+
+**Never start or stop a stack yourself.** Check it is up: `bothy ls` or `lando list` (`lando info` prints the app's config even when it is stopped, so it doesn't tell you). If it is down, ask the user to start it in their own terminal, not with `!`: starting takes minutes and may ask for a password. Never wipe or reseed the database (`bothy mfs`, `lando mfs`, `migrate:fresh` and friends).
+
+**bothy and lando fight over ports 80 and 443.** Both run a proxy that needs them. Before asking for a start, check whether the other kind is running (`bothy ls`, `lando list`). If it is, ask the user to stop that one first: `bothy poweroff` before `lando start`, or `lando poweroff` before `bothy start`. bothy fails fast and says the ports are taken; lando tries to work round it, which gets confusing.
 
 ## Machine check
 
@@ -39,7 +43,26 @@ None for this playbook: Composer and PHP come from the app's container. If the u
 - vulnerabilities: `bothy composer audit --format=json`
 - outdated packages, the ones the app pulls in included: `bothy composer outdated --cooldown-period=0 --format=json`. Add `--direct` for only the app's own requirements, `--major-only` for the ones with a new major version.
 - `composer.lock` is committed: `git ls-files composer.lock`
+- If there is a Dockerfile that copies the project folder, `.dockerignore` excludes `auth.json` (`rg -n 'auth.json' .dockerignore`, without opening `auth.json` itself). If not, it is a finding: a build from the developer's folder would put the Flux credentials in the image.
+- **Under lando: the `node` service.** Lando's Laravel recipe can run a very old Node. Compare `lando ssh -s node -c "node --version"` with what Vite needs (`jq .engines node_modules/vite/package.json`). Too old is a finding: lando can't build the frontend, and an old npm ignores `.npmrc` settings such as `min-release-age`. How the frontend should build under lando isn't settled yet, so raise it as a question.
 - `config.allow-plugins` in `composer.json` lists each plugin by name, set to true or false. A bare `"allow-plugins": true` lets any package run plugin code: raise it.
+- **Dependabot and private repositories.** Every private repository in `composer.json`'s `repositories` (such as Flux's, `https://composer.fluxui.dev`) needs a matching entry in `.github/dependabot.yml`. Without one, every Dependabot Composer run fails with "Dependabot can't authenticate to a private package registry". No PR and no alert says so; the only sign is that Dependabot has never opened a Composer PR (see the main skill's Dependabot section). The fix, with the credentials stored as Dependabot secrets (Settings → Secrets and variables → Dependabot, at repository or organisation level; Actions secrets don't count). Ask the user what their secrets are called:
+
+  ```yaml
+  registries:
+    flux:
+      type: composer-repository
+      url: https://composer.fluxui.dev
+      username: ${{secrets.FLUX_USERNAME}}
+      password: ${{secrets.FLUX_LICENSE_KEY}}
+
+  updates:
+    - package-ecosystem: "composer"
+      registries:
+        - flux
+  ```
+
+  GitHub's docs only show a secret for the password. A secret for the username too seemed to work on the first run (December 2026), but check the next update job in the Dependabot log after the change ships.
 
 ## Raise, don't bump (Composer additions)
 
@@ -60,6 +83,8 @@ On the chores branch:
    - The frontend: `npm update <package> <package>...`, naming each package `npm outdated` lists.
 
    If the user says yes but a hook or permission rule blocks a command, don't look for another way to run it: hand the commands over, each starting with `cd <project> &&`, and wait. Then check the lock file diff for what actually moved. A package that didn't move is one line in the report, not a question, when the reason is the cooldown (released less than a day ago) or another package's pin (`bothy composer why-not <package> <version>` says which).
+
+   If the app uses Laravel Boost, `composer.json`'s `post-update-cmd` runs `boost:update`, which rewrites Boost's own parts of `CLAUDE.md` and `AGENTS.md` and its skills under `.claude/` and `.agents/`. That is expected: commit them with the dependency bumps.
 2. Rebuild the frontend before the tests: `bothy assets` (see the npm playbook). Laravel's tests fail, or pass for the wrong reason, when Vite's build is missing or stale.
 3. `bothy test --compact`. The tests must pass.
 4. `bothy composer audit` again, to confirm it comes back clean.

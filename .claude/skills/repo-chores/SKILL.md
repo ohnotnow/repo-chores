@@ -25,8 +25,9 @@ The language-specific steps live in playbooks, one file per ecosystem. The share
 | --- | --- |
 | `go.mod` | `playbooks/go.md` |
 | `composer.json` | `playbooks/composer.md` |
+| `package.json` | `playbooks/npm.md` |
 
-A project can need more than one. If a project has a manifest with no playbook yet (`package.json`, `pyproject.toml`...), say so in the report, apply the user's hardening for that tool from their global CLAUDE.md, and do the general steps only.
+A project can need more than one. If a project has a manifest with no playbook yet (`pyproject.toml`, `Cargo.toml`...), say so in the report, apply the user's hardening for that tool from their global CLAUDE.md, and do the general steps only.
 
 **Local playbooks.** The user can keep their own in `local/playbooks/` (top of the repo, git-ignored). Read every file there at the start of a run.
 
@@ -85,7 +86,7 @@ For each playbook the project needs, run its toolchain, dependency and supply-ch
 Each of these gets its own conversation. Do the homework first so the chat starts from facts, not "there's a new version, want it?". Playbooks add their own items to this list.
 
 - **A major version jump.** Find which functions and classes the code uses from the old version (grep the imports and call sites), read the new version's release notes, changelog or migration guide, and report what happened to each one the code uses. "You use these four functions, two were renamed and one now returns an error."
-- **A reachable high or critical vulnerability.** Show where it is reached (file:line) and the severity. The decision is whether to fix and tag a patch release now.
+- **A reachable high or critical vulnerability.** Reachable means the app's own code calls it, directly or through a dependency on a path the app actually uses: phpseclib reached only through a login provider the app never uses doesn't count. Show where it is reached (file:line) and the severity. The decision is whether to fix and tag a patch release now.
 - **A dependency that looks deliberately held back** - a comment next to it, an old pin, an exclusion.
 - **An archived upstream** (`gh repo view <owner>/<repo> --json isArchived`).
 - **A bump that breaks the tests or the build.**
@@ -104,13 +105,25 @@ Bumps within the same major version are routine. A major bump is a decision: rea
 
 Workflows can also pin tool versions; the playbooks say how to check those.
 
+**GitLab CI.** If the project has a `.gitlab-ci.yml`, each `image:` (and `services:`) line should name a current tag pinned by digest, e.g. `docker:28@sha256:...`. A floating or frozen tag (`docker:stable`, `latest`) is a finding: check when Docker Hub last updated it, `curl -s https://hub.docker.com/v2/repositories/library/<image>/tags/<tag> | jq -r .last_updated` (for an image outside `library/`, use `<namespace>/<image>`). Images named by a variable (`$QA_IMAGE_NAME`) are the project's own builds: skip them.
+
+**Database images follow production.** A database service in CI, or in a stack file CI deploys, should match what that app runs in production, even when that is old (an end-of-life MySQL can be deliberate). Pinning its current tag by digest is routine; changing the engine or major version is a decision: ask the developer what the app's production database is.
+
 ### 5. Docker
 
-Dockerfiles should pin their base image by digest. The playbooks cover the build steps inside them.
+Dockerfiles, and CI images, should pin their base image by digest. Get the digest for a tag with `docker buildx imagetools inspect <image>:<tag>` (the `Digest:` line). A local playbook can exempt the user's own images.
+
+A Dockerfile that copies the whole project folder (`COPY . ...`) needs a `.dockerignore` that keeps secrets out of the image: `.env`, plus whatever the playbooks name. CI usually builds from a clean checkout, where those files don't exist, but a build from the developer's own folder would bake them in. Compare it with `.gitignore`: a local-only file that looks like it holds secrets (`.env.production`, `.env.backup`, a key file) and isn't in `.dockerignore` is a finding. Not every `.env*` file, though: tracked ones such as a CI test config may be needed in the image.
+
+Stack and compose files that CI deploys (a QA or production stack) get the same digest check for each `image:`. Local development compose files (`compose.dev.yml` and the like) belong to the developer's tooling: leave them.
+
+The playbooks cover the build steps inside the Dockerfile.
 
 ### 6. Dependabot
 
 - alerts switched on? `gh api -i 'repos/{owner}/{repo}/vulnerability-alerts' | head -1`: 204 means on, 404 off. If off, the alerts call below fails with a 403. Make switching them on a finding, and recommend it unless a project note says otherwise. Once the user agrees: `gh api -X PUT 'repos/{owner}/{repo}/vulnerability-alerts'`.
+- config: `.github/dependabot.yml` should have an entry, with a `cooldown`, for every ecosystem the project uses: each manifest a playbook was loaded for (`composer`, `npm`, `gomod`...), `github-actions` if there are workflows, and `docker` for every folder with a Dockerfile. A missing entry or cooldown is a finding.
+- is it actually running? An empty PR list can mean Dependabot is failing quietly. List every PR it has ever opened, by ecosystem: `gh pr list --author 'app/dependabot' --state all --limit 200 --json headRefName --jq '.[].headRefName' | cut -d/ -f2 | sort | uniq -c`. An ecosystem in `dependabot.yml` that has outdated packages (or open alerts) but no PR ever is a finding: ask the user to look at the repo's Insights → Dependency graph → Dependabot → "Recent update jobs" for the error (there's no `gh` command for it).
 - open PRs: `gh pr list --author 'app/dependabot' --state open`
 - open alerts: `gh api 'repos/{owner}/{repo}/dependabot/alerts?state=open' --jq '.[] | {number, package: .dependency.package.name, severity: .security_advisory.severity, summary: .security_advisory.summary}'`
 
@@ -121,6 +134,7 @@ Treat these as a to-do list to cross-check against your own findings. Never merg
 - tags, newest first: `git tag --sort=-v:refname` (plain `git tag` sorts as strings, so v0.9.0 comes after v0.34.0)
 - if there is a CHANGELOG.md, check it has an entry for every tag since the last documented one, not just the newest. Use the changelog skill to draft entries.
 - suggest the next semver tag. Dependency, toolchain and Actions bumps are a patch.
+- no tags at all: one line in the report ("no releases yet"). Don't suggest a first tag or push for a release process, and leave the tag lines out of the closing commands.
 - the CHANGELOG entry is committed on the chores branch, before `agent-brancher finish`.
 
 ## Report
