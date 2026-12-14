@@ -59,6 +59,12 @@ hdr() { printf '\n== %s\n' "$*"; }
 say() { printf '%s\n' "$*"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 yn() { if [ -n "$1" ]; then echo yes; else echo no; fi; }
+# committed FILE: whether git tracks it (IS_GIT is set in the git section).
+committed() {
+    if [ -z "$IS_GIT" ]; then echo "not a git repository"
+    elif git ls-files --error-unmatch "$1" >/dev/null 2>&1; then echo yes
+    else echo NO; fi
+}
 
 # Indent piped lines by two spaces, or print "none" if there are none.
 indent() {
@@ -143,7 +149,8 @@ def newest($p): map(select(startswith($p))) | sort_by(split(".") | map(tonumber)
    | .key]
 | "\(newest($prefix)) \(newest(""))"'
 pypi_newest() { local out; out=$(curl -sf "https://pypi.org/pypi/$1/json") || return 1; printf '%s' "$out" | jq -r --arg prefix "$2" --arg days "$3" "$PYPI_NEWEST_JQ"; }
-pip_severities() { local out; out=$(gh api "/advisories?ecosystem=pip&affects=$1@$2&per_page=100" --jq '[.[].severity] | group_by(.) | map("\(.[0]) \(length)") | join(", ")') || return 1; echo "${out:-not in the GitHub database}"; }
+# gh_severities ECOSYSTEM PACKAGE VERSION: GitHub's severities for that version, counted.
+gh_severities() { local out; out=$(gh api "/advisories?ecosystem=$1&affects=$2@$3&per_page=100" --jq '[.[].severity] | group_by(.) | map("\(.[0]) \(length)") | join(", ")') || return 1; echo "${out:-not in the GitHub database}"; }
 uv_latest() { gh api repos/astral-sh/uv/releases/latest --jq .tag_name; }
 python_eol() { curl -sf https://endoflife.date/api/python.json | jq -r '.[] | select(.eol > (now | todate)) | "\(.cycle) end=\(.eol)"'; }
 # The part of a version that a routine bump keeps: "3." for 3.13.3, "0.75." for 0.75.0.
@@ -161,7 +168,45 @@ swift_tags() {
 # newest_tag PREFIX: the newest of the tags on stdin starting with PREFIX ("" for any).
 newest_tag() { jq -Rrs --arg p "$1" 'split("\n") | map(select(test("^v?[0-9]")) | ltrimstr("v")) | map(select(startswith($p))) | sort_by(split(".") | map(tonumber)) | last // "none"'; }
 swift_advisories() { local out; out=$(gh api "/advisories?ecosystem=swift&affects=github.com/$1@$2&per_page=100" --jq '[.[] | "\(.ghsa_id) \(.severity)"] | join(", ")') || return 1; echo "${out:-none}"; }
+# brew_how FORMULA LATEST: how to update a tool Homebrew installed, comparing the
+# version Homebrew has published with what this Mac's Homebrew knows about
+# (a stale list means brew upgrade installs an old version) and the latest release.
+brew_published() { curl -sf "https://formulae.brew.sh/api/formula/$1.json" | jq -er .versions.stable; }
+brew_how() {
+    local pub known
+    pub=$(cached $HALF_DAY $HALF_DAY "brew-published-$1" brew_published "$1") || pub=""
+    known=$(brew info --json=v2 "$1" 2>/dev/null | jq -r '.formulae[0].versions.stable // empty')
+    if [ -z "$pub" ]; then printf 'Homebrew: brew upgrade %s (what Homebrew has published COULD NOT CHECK)' "$1"
+    elif [ -n "$known" ] && [ "$known" != "$pub" ]; then printf 'Homebrew has published %s, but this Mac'"'"'s Homebrew only knows %s: brew update, then brew upgrade %s' "$pub" "$known" "$1"
+    else printf 'Homebrew: brew upgrade %s (Homebrew has published %s)' "$1" "$pub"
+    fi
+    if [ -n "$pub" ] && [ -n "$2" ] && ! ver_le "$2" "$pub"; then printf '; Homebrew has not packaged %s yet' "$2"; fi
+}
 latest_release() { gh api "repos/$1/releases/latest" --jq '"\(.tag_name) (\(.published_at[0:10]))"'; }
+
+# Rust. crates.io asks automated clients to name themselves.
+CRATES_UA="repo-chores (chores-facts.sh)"
+rust_stable() { curl -sf https://static.rust-lang.org/dist/channel-rust-stable.toml | awk '/^\[pkg\.rust\]/ {p=1} p && /^version/ {print $3; exit}' | tr -d '"'; }
+crate_max() { curl -sf -A "$CRATES_UA" "https://crates.io/api/v1/crates/$1" | jq -er '.crate.max_stable_version'; }
+# crate_newest NAME PREFIX DAYS: from the sparse index, the newest release that
+# isn't yanked or a pre-release, starting with PREFIX, then the newest of all,
+# each published at least DAYS days ago (Cargo's min-publish-age).
+crate_newest() {
+    local n p out
+    n=$(printf '%s' "$1" | tr 'A-Z' 'a-z')
+    case ${#n} in
+        1) p="1/$n" ;; 2) p="2/$n" ;; 3) p="3/$(printf '%s' "$n" | cut -c1)/$n" ;;
+        *) p="$(printf '%s' "$n" | cut -c1-2)/$(printf '%s' "$n" | cut -c3-4)/$n" ;;
+    esac
+    out=$(curl -sf -A "$CRATES_UA" "https://index.crates.io/$p") || return 1
+    printf '%s\n' "$out" | jq -rs --arg prefix "$2" --arg days "$3" '
+        def v: [scan("[0-9]+") | tonumber];
+        (now - ($days | tonumber) * 86400) as $cut
+        | map(select(.yanked | not) | select(.vers | test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))
+              | select((.pubtime // "1970-01-01T00:00:00Z") | fromdateiso8601 <= $cut) | .vers)
+        | sort_by(v) as $all
+        | "\(($all | map(select(startswith($prefix))) | last) // "none") \($all | last // "none")"'
+}
 
 # fix_sentence NEEDS NOFIX PREFIX INMAJOR NEWEST REGISTRY: where the fix for a
 # package's advisories lies, compared with the newest release in its major.
@@ -249,8 +294,14 @@ node_schedule() {
 
 # ---------------------------------------------------------------- git
 hdr "git"
-say "branch:         $(git branch --show-current)"
+IS_GIT=""
+git rev-parse --is-inside-work-tree >/dev/null 2>&1 && IS_GIT=1
 DEFAULT_BRANCH=""
+ORIGIN_HOST=""
+if [ -z "$IS_GIT" ]; then
+    say "not a git repository, so the git and GitHub checks are skipped"
+else
+say "branch:         $(git branch --show-current)"
 # Only the host is printed: a remote URL can carry a token.
 ORIGIN_HOST=$(git remote get-url origin 2>/dev/null | sed -E 's#^[a-z+]+://##; s#^[^@/]*@##; s#[:/].*##')
 ON_GITHUB=""
@@ -286,6 +337,7 @@ else
     say "working tree:   $(printf '%s\n' "$CHANGES" | wc -l | tr -d ' ') changed or untracked:"
     printf '%s\n' "$CHANGES" | head -20 | indent
 fi
+fi
 
 # ---------------------------------------------------------------- what the project has
 HAS_COMPOSER=""; HAS_NPM=""; HAS_GO=""
@@ -296,6 +348,8 @@ HAS_PY=""
 { [ -f pyproject.toml ] || [ -n "$(ls requirements*.txt setup.py Pipfile 2>/dev/null)" ]; } && HAS_PY=1
 HAS_SWIFT=""
 { [ -f Package.swift ] || [ -n "$(ls -d ./*.xcodeproj ./*.xcworkspace 2>/dev/null)" ]; } && HAS_SWIFT=1
+HAS_RUST=""
+[ -f Cargo.toml ] && HAS_RUST=1
 DOCKERFILES=$( (project_files 'Dockerfile*'; project_files '*.Dockerfile') | sort -u)
 WORKFLOWS=$(ls .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null)
 
@@ -305,6 +359,7 @@ say "package.json:  $(yn "$HAS_NPM")"
 say "go.mod:        $(yn "$HAS_GO")"
 say "python:        $(yn "$HAS_PY")"
 say "swift:         $(yn "$HAS_SWIFT")"
+say "Cargo.toml:    $(yn "$HAS_RUST")"
 DF_LIST=$(printf '%s' "$DOCKERFILES" | tr '\n' ' ')
 WF_LIST=$(printf '%s' "$WORKFLOWS" | tr '\n' ' ')
 say "Dockerfiles:   ${DF_LIST:-none}"
@@ -454,7 +509,9 @@ for f in $DOCKERFILES; do
     hdr "dockerfile $f"
     if grep -qE '^[ ]*COPY[ ]+(--[^ ]+[ ]+)*\.[ ]' "$f"; then
         say "copies the whole folder (COPY . ...): yes"
-        if [ -f .dockerignore ]; then
+        if [ -f .dockerignore ] && [ -z "$IS_GIT" ]; then
+            say "git-ignored files .dockerignore misses: not a git repository, so there is no ignore list to compare"
+        elif [ -f .dockerignore ]; then
             say "git-ignored top-level files and folders that no .dockerignore line matches (names only, never opened):"
             git ls-files --others --ignored --exclude-standard --directory 2>/dev/null | sed 's|/$||' | grep -v / > "$TMPD/ignored"
             while read -r ignored; do
@@ -528,7 +585,7 @@ app() { "$RUNNER" "$@"; }
 # ---------------------------------------------------------------- composer
 if [ -n "$HAS_COMPOSER" ]; then
     hdr "composer"
-    say "composer.lock committed: $(git ls-files composer.lock | grep -q . && echo yes || echo NO)"
+    say "composer.lock committed: $(committed composer.lock)"
     say "allow-plugins: $(jq -c '.config["allow-plugins"] // "not set"' composer.json)"
     say "cooldown in composer.json: $(jq -c '.config.policy.cooldown // "none"' composer.json)"
     say "repositories: $(jq -c '[.repositories // [] | .[] | .url // .type]' composer.json)"
@@ -626,7 +683,7 @@ if [ -n "$HAS_NPM" ]; then
     for setting in min-release-age ignore-scripts allow-git; do
         say ".npmrc $setting: $(grep -E "^$setting=" .npmrc 2>/dev/null || echo MISSING)"
     done
-    say "package-lock.json committed: $(git ls-files package-lock.json | grep -q . && echo yes || echo NO); lockfileVersion $(jq -r '.lockfileVersion' package-lock.json 2>/dev/null)"
+    say "package-lock.json committed: $(committed package-lock.json); lockfileVersion $(jq -r '.lockfileVersion' package-lock.json 2>/dev/null)"
     # npm audit reads the lock file, so it works without node_modules.
     capture npm audit --json
     if json_ok '.metadata.vulnerabilities'; then
@@ -665,11 +722,13 @@ if [ -n "$HAS_PY" ]; then
     if have uv; then
         UV_PATH=$(command -v uv)
         case "$UV_PATH" in
-            /opt/homebrew/*|/usr/local/Cellar/*|/home/linuxbrew/*) UV_HOW="Homebrew: brew upgrade uv" ;;
+            /opt/homebrew/*|/usr/local/Cellar/*|/home/linuxbrew/*) UV_HOW="brew" ;;
             "$HOME"/.local/bin/*|"$HOME"/.cargo/bin/*) UV_HOW="Astral's installer: uv self update" ;;
             *) UV_HOW="installed some other way, at $UV_PATH" ;;
         esac
-        say "machine uv: $(uv --version | awk '{print $2}'); latest release: $(cached $DAY $DAY uv-latest uv_latest || echo COULD NOT CHECK) ($UV_HOW)"
+        UV_LATEST=$(cached $DAY $DAY uv-latest uv_latest) || UV_LATEST=""
+        [ "$UV_HOW" = brew ] && UV_HOW=$(brew_how uv "$UV_LATEST")
+        say "machine uv: $(uv --version | awk '{print $2}'); latest release: ${UV_LATEST:-COULD NOT CHECK} ($UV_HOW)"
     else
         cant "uv" "uv is not installed"
     fi
@@ -689,7 +748,7 @@ if [ -n "$HAS_PY" ]; then
         say "$r: $(grep -cvE '^[[:space:]]*(#|$|-)' "$r") requirements, $(grep -cE '==' "$r") pinned with =="
     done
     if [ -f uv.lock ]; then
-        say "uv.lock committed: $(git ls-files uv.lock | grep -q . && echo yes || echo NO)"
+        say "uv.lock committed: $(committed uv.lock)"
         say "sources other than PyPI (from uv.lock):"
         awk '/^\[\[package\]\]/ {name=""} /^name = / {name=$3; gsub(/"/, "", name)} /^source = \{ (git|url) =/ {split($0, a, "\""); print name ": " $4 " " a[2]}' uv.lock | sed 's/=$//' | indent
         PROJ_NAME=$(grep -E '^name[ ]*=' pyproject.toml | head -1 | sed -E 's/.*=[ ]*"([^"]+)".*/\1/' | tr 'A-Z_.' 'a-z--')
@@ -733,7 +792,7 @@ if [ -n "$HAS_PY" ]; then
                 prefix=$(major_prefix "$ver")
                 inm=$(cached $DAY $DAY "pypi-$pkg-$prefix-$EXCL_DAYS" pypi_newest "$pkg" "$prefix" "$EXCL_DAYS") || inm="? ?"
                 newest=${inm#* }; inm=${inm% *}
-                sev=$(cached $DAY $DAY "pip-severities-$pkg-$ver" pip_severities "$pkg" "$ver") || sev="severities COULD NOT CHECK"
+                sev=$(cached $DAY $DAY "pip-severities-$pkg-$ver" gh_severities pip "$pkg" "$ver") || sev="severities COULD NOT CHECK"
                 say "$pkg $ver: $count ($sev); $(fix_sentence "$needs" "$nofix" "$prefix" "$inm" "$newest" PyPI)"
             done < "$TMPD/pyvulns" | indent
             printf '%s' "$OUT" | jq -r '.vulnerabilities[] | [(((.aliases // []) + [.id]) | map(select(startswith("CVE-"))) | first) // (((.aliases // []) + [.id]) | map(select(startswith("GHSA-"))) | first) // .id, "python \(.dependency.name)"] | @tsv' >> "$VULNS"
@@ -766,7 +825,8 @@ if [ -n "$HAS_SWIFT" ]; then
     say "Package.resolved files (the lock files):"
     find . \( -path ./build -o -path ./.build -o -path ./.git -o -path '*/DerivedData' \) -prune -o -name Package.resolved -print 2>/dev/null | sed 's|^\./||' > "$TMPD/resolved"
     while read -r r; do
-        if git ls-files --error-unmatch "$r" >/dev/null 2>&1; then say "$r: committed"
+        if [ -z "$IS_GIT" ]; then say "$r: not a git repository"
+        elif git ls-files --error-unmatch "$r" >/dev/null 2>&1; then say "$r: committed"
         elif git check-ignore -q "$r"; then say "$r: NOT committed (git-ignored)"
         else say "$r: NOT committed (untracked)"
         fi
@@ -813,6 +873,116 @@ if [ -n "$HAS_SWIFT" ]; then
     fi
 fi
 
+# ---------------------------------------------------------------- rust
+if [ -n "$HAS_RUST" ]; then
+    hdr "rust"
+    if ! have cargo; then
+        cant "rust checks" "cargo is not installed"
+    elif ! capture cargo --version; then
+        cant "rust checks" "cargo is installed but doesn't run: $ERR"
+    else
+        case "$(command -v rustc)" in
+            */.cargo/bin/*) RUST_HOW="rustup: rustup update" ;;
+            /opt/homebrew/*|/usr/local/*|/home/linuxbrew/*) RUST_HOW="brew" ;;
+            *) RUST_HOW="installed at $(command -v rustc)" ;;
+        esac
+        RUST_LATEST=$(cached $DAY $DAY rust-stable rust_stable) || RUST_LATEST=""
+        [ "$RUST_HOW" = brew ] && RUST_HOW=$(brew_how rust "$RUST_LATEST")
+        say "machine rustc: $(rustc --version | awk '{print $2}'); latest stable: ${RUST_LATEST:-COULD NOT CHECK} ($RUST_HOW)"
+        if AUDIT_VER=$(cargo audit --version 2>/dev/null); then
+            say "cargo-audit: $(printf '%s' "$AUDIT_VER" | awk '{print $2}'); latest: $(cached $DAY $DAY crate-max-cargo-audit crate_max cargo-audit || echo COULD NOT CHECK)"
+        else
+            cant "cargo-audit" "cargo-audit is not installed"
+        fi
+        # Cargo's cooldown (min-publish-age), from Rust 1.100. Config files are read
+        # from the project upwards, then from CARGO_HOME.
+        CARGO_CFG_HOME="${CARGO_HOME:-$HOME/.cargo}"
+        RUST_AGE_GLOBAL=$(grep -hE '^[[:space:]]*global-min-publish-age' "$CARGO_CFG_HOME/config.toml" "$CARGO_CFG_HOME/config" 2>/dev/null | head -1 | sed -E 's/.*=[ ]*//')
+        RUST_AGE_PROJ=$(grep -hE '^[[:space:]]*global-min-publish-age' .cargo/config.toml .cargo/config 2>/dev/null | head -1 | sed -E 's/.*=[ ]*//')
+        say "min-publish-age (needs Rust 1.100+): global ($CARGO_CFG_HOME/config.toml) ${RUST_AGE_GLOBAL:-none}; in the project (.cargo/config.toml, so CI gets it too) ${RUST_AGE_PROJ:-none}; CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE ${CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE:+set}${CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE:-not set}"
+        # The window to respect when finding the newest versions, in days.
+        RUST_AGE_DAYS=$(printf '%s' "${RUST_AGE_PROJ:-$RUST_AGE_GLOBAL}" | tr -d '"' | awk '{n=$1+0} $2 ~ /^week/ {n*=7} $2 ~ /^month/ {n*=30} $2 ~ /^(hour|minute|second)/ {n=0} {print n+0}')
+        RUST_AGE_DAYS=${RUST_AGE_DAYS:-0}
+        say "Cargo.toml: edition $(grep -E '^edition' Cargo.toml | head -1 | sed -E 's/.*=[ ]*//' | tr -d '"'); rust-version $(grep -E '^rust-version' Cargo.toml | head -1 | sed -E 's/.*=[ ]*//' | tr -d '"' | grep . || echo none)"
+        TOOLCHAIN_FILE=$(ls rust-toolchain.toml rust-toolchain 2>/dev/null | head -1)
+        if [ -n "$TOOLCHAIN_FILE" ]; then
+            say "$TOOLCHAIN_FILE: $(grep -E 'channel|^[0-9a-z]' "$TOOLCHAIN_FILE" | head -1)"
+        else
+            say "rust-toolchain file: none"
+        fi
+        if [ -f Cargo.lock ]; then
+            say "Cargo.lock committed: $(committed Cargo.lock)"
+            say "crates from somewhere other than crates.io (from Cargo.lock):"
+            awk '/^\[\[package\]\]/ {name=""; ver=""} /^name = / {name=$3} /^version = / {ver=$3} /^source = / && $3 !~ /crates\.io-index/ {print name " " ver " " $3}' Cargo.lock | tr -d '"' | indent
+        else
+            say "Cargo.lock: none"
+        fi
+        if [ -n "$WORKFLOWS" ]; then
+            say "workflow Rust toolchain lines:"
+            # shellcheck disable=SC2086
+            grep -HnE 'rust-toolchain|toolchain:|rustup |setup-rust|rust-version|cargo (install|binstall)' $WORKFLOWS | indent
+            for w in $WORKFLOWS; do
+                grep -qE 'rust-toolchain|rustup |setup-rust' "$w" && continue
+                # cargo in the workflow itself, or in a script of the repo's that it runs
+                via=""
+                grep -qE '(^|[^-])cargo ' "$w" && via="directly"
+                for sc in $(grep -oE '(\./)?[A-Za-z0-9_./-]+\.sh' "$w" | sed 's|^\./||' | sort -u); do
+                    [ -f "$sc" ] && grep -qE '(^|[^-])cargo ' "$sc" && via="${via:+$via and }via $sc"
+                done
+                [ -n "$via" ] && say "  $w runs cargo ($via) with no Rust setup step, so it builds with whatever Rust its runner image has"
+            done
+        fi
+        # Direct dependencies, so the update lists can leave the transitive ones out.
+        cargo metadata --no-deps --format-version 1 2>/dev/null | jq -r '.packages[].dependencies[].name' | sort -u > "$TMPD/rustdirect"
+        if capture cargo update --dry-run --verbose; then
+            ULOG="$TMPD/rustupdate"
+            cat "$TMPD/err" > "$ULOG"
+            say "cargo update --dry-run (routine: what Cargo.toml's ranges allow; nothing is written):"
+            say "  $(grep -E '^[ ]*Locking' "$ULOG" | sed 's/^ *//')"
+            say "  $(grep -cE '^[ ]*Updating [^ ]+ v' "$ULOG") to update, $(grep -cE '^[ ]*Adding ' "$ULOG") to add, $(grep -cE '^[ ]*Removing ' "$ULOG") to remove, $(grep -cE '^[ ]*Downgrading ' "$ULOG") to downgrade"
+            say "  new crates it would bring in:"
+            grep -E '^[ ]*Adding ' "$ULOG" | sed 's/^ *Adding //' | indent | indent
+            say "  direct dependencies it would update:"
+            grep -E '^[ ]*(Updating [^ ]+ v|Downgrading )' "$ULOG" | sed -E 's/^ *(Updating|Downgrading) //' | awk 'NR == FNR {d[$1]; next} $1 in d' "$TMPD/rustdirect" - | indent | indent
+            say "  direct dependencies with a newer release outside their range (a major):"
+            grep -E '^[ ]*Unchanged .*available' "$ULOG" | sed -E 's/^ *Unchanged //' | awk 'NR == FNR {d[$1]; next} $1 in d' "$TMPD/rustdirect" - | indent | indent
+        else
+            cant "cargo update --dry-run" "$ERR"
+        fi
+        if [ -z "$AUDIT_VER" ]; then
+            :
+        elif [ ! -f Cargo.lock ]; then
+            cant "cargo audit" "no Cargo.lock to audit"
+        else
+            capture cargo audit --json
+            if json_ok '.vulnerabilities'; then
+                say "audit of Cargo.lock: $(printf '%s' "$OUT" | jq -r '"\(.lockfile."dependency-count") crates, \(.vulnerabilities.count) advisories"')"
+                say "vulnerable crates (advisories and GitHub's severities; the version that fixes them all; newest in its major):"
+                printf '%s' "$OUT" | jq -r '
+                    def v: [scan("[0-9]+") | tonumber];
+                    .vulnerabilities.list | group_by(.package.name + " " + .package.version)[]
+                    | .[0].package.version as $cur
+                    | (map([.versions.patched[] | scan("[0-9]+\\.[0-9]+\\.[0-9]+")] | map(select(v > ($cur | v))) | sort_by(v) | first)) as $mins
+                    | [.[0].package.name, $cur, (length | tostring),
+                       ($mins | map(select(. != null)) | sort_by(v) | last // "none"),
+                       ($mins | map(select(. == null)) | length | tostring)] | @tsv' > "$TMPD/rustvulns"
+                while IFS="$(printf '\t')" read -r pkg ver count needs nofix; do
+                    prefix=$(major_prefix "$ver")
+                    inm=$(cached $DAY $DAY "crate-newest-$pkg-$prefix-$RUST_AGE_DAYS" crate_newest "$pkg" "$prefix" "$RUST_AGE_DAYS") || inm="? ?"
+                    newest=${inm#* }; inm=${inm% *}
+                    sev=$(cached $DAY $DAY "rust-severities-$pkg-$ver" gh_severities rust "$pkg" "$ver") || sev="severities COULD NOT CHECK"
+                    say "$pkg $ver: $count ($sev); $(fix_sentence "$needs" "$nofix" "$prefix" "$inm" "$newest" crates.io)"
+                done < "$TMPD/rustvulns" | indent
+                printf '%s' "$OUT" | jq -r '.vulnerabilities.list[] | [((.advisory.aliases // []) | map(select(startswith("CVE-"))) | first) // ((.advisory.aliases // []) | map(select(startswith("GHSA-"))) | first) // .advisory.id, "rust \(.package.name) (\(.advisory.id))"] | @tsv' >> "$VULNS"
+                say "warnings (no fix to apply: yanked versions in the lock, unmaintained or unsound crates):"
+                printf '%s' "$OUT" | jq -r '.warnings | to_entries[] | .value[] | "\(.kind) \(.package.name) \(.package.version)\(if .advisory then " (\(.advisory.id))" else "" end)"' | sort | indent
+            else
+                cant "cargo audit" "$ERR"
+            fi
+        fi
+    fi
+fi
+
 # ---------------------------------------------------------------- go
 if [ -n "$HAS_GO" ]; then
     hdr "go"
@@ -834,7 +1004,7 @@ if [ -n "$HAS_GO" ]; then
         if [ "$REQUIRES" = 0 ]; then
             say "go.sum: not needed (no requirements)"
         else
-            say "go.sum committed: $(git ls-files go.sum | grep -q . && echo yes || echo NO)"
+            say "go.sum committed: $(committed go.sum)"
         fi
         say "go env: $(go env -json GOFLAGS GOSUMDB GONOSUMDB GOINSECURE GOPROXY GOPRIVATE | jq -r 'to_entries | map("\(.key)=\(.value)") | join(" ")')"
         if [ -n "$WORKFLOWS" ]; then
@@ -999,8 +1169,11 @@ fi
 
 # ---------------------------------------------------------------- tags and changelog
 hdr "tags and changelog"
-TAGS=$(git tag --sort=-v:refname | head -5)
-if [ -n "$TAGS" ]; then
+TAGS=""
+[ -n "$IS_GIT" ] && TAGS=$(git tag --sort=-v:refname | head -5)
+if [ -z "$IS_GIT" ]; then
+    say "tags: not a git repository"
+elif [ -n "$TAGS" ]; then
     say "newest tags: $(printf '%s' "$TAGS" | tr '\n' ' ')"
     say "commits since $(printf '%s\n' "$TAGS" | head -1): $(git rev-list --count "$(printf '%s\n' "$TAGS" | head -1)..HEAD" 2>/dev/null)"
 else

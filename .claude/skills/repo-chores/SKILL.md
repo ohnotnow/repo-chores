@@ -28,8 +28,9 @@ The language-specific steps live in playbooks, one file per ecosystem. The share
 | `package.json` | `playbooks/npm.md` |
 | `pyproject.toml`, `requirements*.txt`, `setup.py`, `Pipfile` | `playbooks/python.md` |
 | `Package.swift`, `*.xcodeproj`, `*.xcworkspace` | `playbooks/swift.md` |
+| `Cargo.toml` | `playbooks/rust.md` |
 
-A project can need more than one. If a project has a manifest with no playbook yet (`Cargo.toml`, `Gemfile`...), say so in the report, apply the user's hardening for that tool from their global CLAUDE.md, and do the general steps only.
+A project can need more than one. If a project has a manifest with no playbook yet (`Gemfile`, `pom.xml`...), say so in the report, apply the user's hardening for that tool from their global CLAUDE.md, and do the general steps only.
 
 **Local playbooks.** The user can keep their own in `local/playbooks/` (top of the repo, git-ignored). Read every file there at the start of a run.
 
@@ -56,6 +57,8 @@ The first line of every project report names the playbooks loaded, local ones ma
 ## Before the projects: the machine
 
 Once per run, before any project, run the "Machine check" section of every playbook the run's projects need. If a tool is behind, stop and ask the user to update it, as the playbook says. Don't start the projects that need it until it is current.
+
+For a tool installed with Homebrew, the fact sheet compares three versions: the latest release, the one Homebrew has published, and the one this Mac's Homebrew knows about. Give the user the command it names. If the Mac's Homebrew is stale, `brew upgrade` on its own quietly installs an old version, so the command is `brew update` first. If Homebrew hasn't packaged the latest release yet, the choice is to wait or install it another way: that is the user's call. Upgrading one formula can move a library others share (a Rust upgrade once left node and libgit2 unable to start), so after any `brew upgrade`, ask the user to run `brew outdated` and upgrade what it lists before trusting the tools.
 
 ## Per project
 

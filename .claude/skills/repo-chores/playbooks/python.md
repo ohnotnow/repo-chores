@@ -6,7 +6,7 @@ uv runs on the Mac, in the project folder. The fact sheet's "python" section cov
 
 ## Machine check
 
-- uv: the fact sheet's `machine uv` line gives the version on the Mac, the latest release, and how it was installed. Duration values for `exclude-newer` (`"7 days"`) need uv 0.9.17 or later. If uv is behind, say so and give the update command for the developer to run: `uv self update` for Astral's installer, `brew upgrade uv` for Homebrew. `uv audit` asks an online database (OSV), so an older uv still audits correctly: this is a nudge, not a stop.
+- uv: the fact sheet's `machine uv` line gives the version on the Mac, the latest release, and how it was installed. Duration values for `exclude-newer` (`"7 days"`) need uv 0.9.17 or later. If uv is behind, say so and give the update command the fact sheet names for the developer to run (`uv self update` for Astral's installer; for Homebrew, see "Before the projects" in the main skill). `uv audit` asks an online database (OSV), so an older uv still audits correctly: this is a nudge, not a stop.
 
 ## Checks
 
