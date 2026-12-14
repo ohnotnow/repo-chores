@@ -1,2 +1,7 @@
-local/
+# Everything in local/ is yours and stays out of git, apart from the empty
+# local/playbooks/ folder itself (kept with a .gitkeep so it ships).
+local/*
+!local/playbooks/
+local/playbooks/*
+!local/playbooks/.gitkeep
 .ant/
