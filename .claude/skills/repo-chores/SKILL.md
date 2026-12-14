@@ -59,6 +59,12 @@ Once per run, before any project, run the "Machine check" section of every playb
 
 ### 1. Look before touching anything
 
+**Start with the fact sheet:** `.claude/skills/repo-chores/chores-facts.sh <project-folder>`. It is read-only, takes under a minute, and prints the facts most checks below need: git state, Dependabot (config, PR history, alerts), Actions, every image with its pin and Docker Hub date, the Dockerfiles' build steps, and the composer, npm and go sections for the manifests present. It gives facts, not verdicts: judge them with this file and the playbooks. Run a playbook's commands by hand only for what the script doesn't cover (reachability, major-version homework, the browser check) or to dig into something it printed.
+
+A check that couldn't run prints "COULD NOT CHECK" with the reason, and the summary at the end counts them. Each one is a finding in its own right: never report that area as clean.
+
+The script is young, so trust your nose over it. If a line looks odd (a "none" where you'd expect plenty, a count that doesn't fit what you know about the project), check it by hand before believing it. Say what you found: a script that misled you needs fixing, and fixing it is part of looking after this skill.
+
 Report the git state first:
 
 - current branch, and the default branch: `gh repo view --json defaultBranchRef --jq .defaultBranchRef.name`
@@ -162,6 +168,8 @@ Do 1-3 now? Then 4 and 5 one at a time.
 Then:
 
 1. Settle every finding. Routine items can go in one question; decisions one at a time, as a conversation. Each ends as: do now, file in the project's tracker (only when the user says so), or leave.
+
+   **Use AskUserQuestion for choices with obvious options:** the routine list (a multi-select of which to do now), lock-file commands ("Is it OK if I run these?"), commit groups and the `agent-brancher finish` confirmation. Keep each question readable on its own, since the dialog can hide what came before it. Don't use it to open a "Raise, don't bump" item: those start as a conversation, because the best answers are often not one of the options. Offer a picker at the end of one only once the choices are clear.
 2. Start the branch (see "Making changes"), do the agreed work, verify it, and report the result in a line.
 3. Offer to commit in sensible groups with `agent-commit`, CHANGELOG entry included, then offer `agent-brancher finish`.
 4. Close with one short message: what changed, the suggested tag, and the commands for the user to run, default branch first:

@@ -17,7 +17,7 @@ Compare each of the project's Go versions with the latest release (from the mach
 - workflows: `go-version` / `go-version-file` in `.github/workflows/*.yml`
 - Dockerfiles: `FROM golang:...`
 
-Release workflows should build with `go-version: stable` (see the golang skill, "Which Go builds the release"). Raising the go.mod `go` directive is a decision, not routine: it forces anyone importing the module onto that version.
+Release workflows should build with `go-version: stable` (see the golang skill, "Which Go builds the release"). A workflow with `go-version-file: go.mod` builds with go.mod's `toolchain` line, or else its `go` line, however current the Mac is, so `govulncheck ./...` on the Mac can come back clean while the shipped binaries carry stdlib vulnerabilities. The fact sheet scans the latest release's binary (`govulncheck -mode binary`) for this reason: binary mode gives symbols but no call stack, so for reachability, find where the app calls those symbols. Raising the go.mod `go` directive is a decision, not routine: it forces anyone importing the module onto that version.
 
 Workflows can also pin Go tools, such as `go run golang.org/x/vuln/cmd/govulncheck@v1.8.0` or `go install ...@vX`. Compare each with its module's latest (`go list -m golang.org/x/vuln@latest`). Bumping these is routine.
 
@@ -31,7 +31,7 @@ Workflows can also pin Go tools, such as `go run golang.org/x/vuln/cmd/govulnche
 
 **Severity:** the Go vulnerability database does not record severity, and plain govulncheck output shows only the GO- id. Get its aliases with `curl -s https://vuln.go.dev/ID/<GO-id>.json | jq .aliases`, then look up the GHSA:
 `gh api /advisories/<GHSA-id> --jq '{severity, cvss: .cvss_severities.cvss_v3.score, summary}'`
-If the only alias is a CVE: `gh api '/advisories?cve_id=<CVE>' --jq '.[] | {ghsa_id, severity}'`.
+If the only alias is a CVE: `gh api '/advisories?cve_id=<CVE>' --jq '.[] | {ghsa_id, severity}'`. Some ids have no GHSA yet, or a severity of `unknown`: judge those from the advisory's own summary on vuln.go.dev and from reachability, and say in the report that the severity is your own reading.
 
 **A "routine" bump can raise the go directive**, which makes it a decision. Before bumping, read the candidate's own go.mod: `curl -s https://proxy.golang.org/<module>/@v/<version>.mod | rg '^go '` (in the module path, write each capital letter as `!` plus the lower-case letter). After `go get`, diff the `go` line in go.mod as a backstop.
 

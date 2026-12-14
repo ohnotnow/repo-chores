@@ -1,0 +1,599 @@
+#!/bin/bash
+# chores-facts.sh: the read-only fact sheet for one repo-chores project.
+#
+# Usage: chores-facts.sh <project-folder>
+#
+# Prints labelled sections of facts (versions, pins, dates, counts) for the
+# agent to judge with the playbooks. It gives no verdicts, and it never
+# changes the project: no updates, no installs, no starting or stopping
+# stacks, no git writes apart from `git fetch`. It never opens auth.json or
+# .env files. Scratch files go in a temporary folder that is removed on exit.
+#
+# A check that fails prints "COULD NOT CHECK", never "none", and the summary
+# at the end counts them. "none" only ever means the command ran and found
+# nothing.
+#
+# Written for the bash 3.2 that macOS ships: no associative arrays, no
+# mapfile, no ${var,,}. Loops that count failures read from files, not
+# pipes, so the counter survives. Needs git, gh, jq, curl; docker, go,
+# govulncheck, npm, bothy and lando are used when present.
+
+PROJECT="$1"
+if [ -z "$PROJECT" ] || [ ! -d "$PROJECT" ]; then
+    echo "usage: chores-facts.sh <project-folder>" >&2
+    exit 2
+fi
+cd "$PROJECT" || exit 2
+
+TMPD=$(mktemp -d "${TMPDIR:-/tmp}/chores-facts.XXXXXX") || exit 2
+trap 'rm -rf "$TMPD"' EXIT
+
+FAILED=0
+FAILED_LIST=""
+
+hdr() { printf '\n== %s\n' "$*"; }
+say() { printf '%s\n' "$*"; }
+have() { command -v "$1" >/dev/null 2>&1; }
+yn() { if [ -n "$1" ]; then echo yes; else echo no; fi; }
+
+# Indent piped lines by two spaces, or print "none" if there are none.
+indent() {
+    local out
+    out=$(cat)
+    if [ -z "$out" ]; then say "  none"; else printf '%s\n' "$out" | sed 's/^/  /'; fi
+}
+
+# A check that could not run: say so, and count it for the summary.
+cant() {
+    FAILED=$((FAILED + 1))
+    FAILED_LIST="${FAILED_LIST}  - $1: $2
+"
+    say "  COULD NOT CHECK ($1): $2"
+}
+
+# capture CMD...: stdout in $OUT, the first non-blank stderr line in $ERR,
+# the exit status in $STATUS. Many tools exit non-zero when they find
+# something (composer audit, npm audit, npm outdated, govulncheck), so callers
+# judge success by the output, not only by the status.
+capture() {
+    OUT=$("$@" 2>"$TMPD/err" </dev/null)
+    STATUS=$?
+    ERR=$(grep -v '^[[:space:]]*$' "$TMPD/err" | head -1)
+    [ -z "$ERR" ] && ERR=$(printf '%s\n' "$OUT" | grep -iE 'error|exception|fatal|not found|no such' | head -1)
+    [ -z "$ERR" ] && ERR="exit status $STATUS, no message"
+    return $STATUS
+}
+
+# Does $OUT parse as JSON and satisfy the jq test?
+json_ok() { printf '%s' "$OUT" | jq -e "$1" >/dev/null 2>&1; }
+
+for tool in git gh jq curl; do
+    have "$tool" || { echo "missing tool: $tool" >&2; exit 2; }
+done
+
+# Files outside vendor/, node_modules/ and .git/, matching a find -name pattern.
+project_files() {
+    find . \( -path ./vendor -o -path ./node_modules -o -path ./.git \) -prune -o -type f -name "$1" -print 2>/dev/null | sed 's|^\./||' | sort
+}
+
+# Docker Hub "last updated" date for name:tag, or "date unknown".
+hub_updated() {
+    local name="$1" tag="$2" repo when
+    case "$name" in
+        */*/*) echo "not on Docker Hub"; return ;;
+        */*) repo="$name" ;;
+        *) repo="library/$name" ;;
+    esac
+    when=$(curl -s "https://hub.docker.com/v2/repositories/$repo/tags/$tag" | jq -r '.last_updated // empty' 2>/dev/null)
+    if [ -n "$when" ]; then echo "${when%%T*}"; else echo "date unknown"; fi
+}
+
+NODE_SCHEDULE=""
+node_schedule() {
+    [ -z "$NODE_SCHEDULE" ] && NODE_SCHEDULE=$(curl -s https://raw.githubusercontent.com/nodejs/Release/main/schedule.json)
+    printf '%s' "$NODE_SCHEDULE"
+}
+
+# ---------------------------------------------------------------- git
+hdr "git"
+say "branch:         $(git branch --show-current)"
+DEFAULT_BRANCH=""
+# Only the host is printed: a remote URL can carry a token.
+ORIGIN_HOST=$(git remote get-url origin 2>/dev/null | sed -E 's#^[a-z+]+://##; s#^[^@/]*@##; s#[:/].*##')
+ON_GITHUB=""
+[ "$ORIGIN_HOST" = github.com ] && ON_GITHUB=1
+if [ -z "$ORIGIN_HOST" ]; then
+    say "remote:         none, so the GitHub checks (Dependabot, PRs, releases) are skipped"
+elif [ -z "$ON_GITHUB" ]; then
+    say "remote:         $ORIGIN_HOST, not GitHub, so the GitHub checks (Dependabot, PRs, releases) are skipped"
+fi
+if [ -z "$ON_GITHUB" ]; then
+    :
+elif capture gh repo view --json defaultBranchRef,visibility; then
+    DEFAULT_BRANCH=$(printf '%s' "$OUT" | jq -r .defaultBranchRef.name)
+    say "default branch: $DEFAULT_BRANCH"
+    say "visibility:     $(printf '%s' "$OUT" | jq -r .visibility)"
+else
+    cant "default branch" "$ERR"
+fi
+if [ -z "$ORIGIN_HOST" ]; then
+    :
+elif git fetch origin -q 2>/dev/null; then
+    say "fetched:        just now"
+else
+    say "fetched:        FAILED; last fetch $(stat -f %Sm .git/FETCH_HEAD 2>/dev/null || echo never)"
+fi
+if [ -n "$DEFAULT_BRANCH" ]; then
+    say "behind/ahead of origin/$DEFAULT_BRANCH: $(git rev-list --left-right --count "origin/$DEFAULT_BRANCH...HEAD" 2>/dev/null | tr '\t' '/')"
+fi
+CHANGES=$(git status --short)
+if [ -z "$CHANGES" ]; then
+    say "working tree:   clean"
+else
+    say "working tree:   $(printf '%s\n' "$CHANGES" | wc -l | tr -d ' ') changed or untracked:"
+    printf '%s\n' "$CHANGES" | head -20 | indent
+fi
+
+# ---------------------------------------------------------------- what the project has
+HAS_COMPOSER=""; HAS_NPM=""; HAS_GO=""
+[ -f composer.json ] && HAS_COMPOSER=1
+[ -f package.json ] && HAS_NPM=1
+[ -f go.mod ] && HAS_GO=1
+DOCKERFILES=$( (project_files 'Dockerfile*'; project_files '*.Dockerfile') | sort -u)
+WORKFLOWS=$(ls .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null)
+
+hdr "manifests"
+say "composer.json: $(yn "$HAS_COMPOSER")"
+say "package.json:  $(yn "$HAS_NPM")"
+say "go.mod:        $(yn "$HAS_GO")"
+DF_LIST=$(printf '%s' "$DOCKERFILES" | tr '\n' ' ')
+WF_LIST=$(printf '%s' "$WORKFLOWS" | tr '\n' ' ')
+say "Dockerfiles:   ${DF_LIST:-none}"
+say "workflows:     ${WF_LIST:-none}"
+say "gitlab ci:     $([ -f .gitlab-ci.yml ] && echo yes || echo no)"
+
+# ---------------------------------------------------------------- dependabot
+if [ -n "$ON_GITHUB" ] || [ -f .github/dependabot.yml ]; then
+hdr "dependabot"
+ALERTS_STATUS=""
+[ -n "$ON_GITHUB" ] && ALERTS_STATUS=$(gh api -i 'repos/{owner}/{repo}/vulnerability-alerts' 2>/dev/null | head -1 | awk '{print $2}')
+if [ -n "$ALERTS_STATUS" ]; then
+    say "alerts switched on: $ALERTS_STATUS (204 on, 404 off)"
+elif [ -n "$ON_GITHUB" ]; then
+    cant "dependabot alerts setting" "no answer from gh api"
+fi
+if [ -f .github/dependabot.yml ]; then
+    say "dependabot.yml entries (ecosystem, directory, cooldown, registries):"
+    awk '
+        function flush() { if (eco != "") printf "  %-16s %-20s cooldown=%s registries=%s\n", eco, dir, cd, reg }
+        /package-ecosystem:/ { flush(); eco=$0; sub(/.*package-ecosystem:[ ]*/, "", eco); gsub(/"/, "", eco); dir="?"; cd="no"; reg="no"; next }
+        eco != "" && /^[ ]+directory:/ { dir=$0; sub(/.*directory:[ ]*/, "", dir); gsub(/"/, "", dir) }
+        eco != "" && /^[ ]+directories:/ { dir="(several)" }
+        eco != "" && /^[ ]+cooldown:/ { cd="yes" }
+        eco != "" && /^[ ]+registries:/ { reg="yes" }
+        END { flush() }
+    ' .github/dependabot.yml
+    say "top-level registry urls: $(grep -E '^[ ]+url:' .github/dependabot.yml | sed 's/.*url:[ ]*//' | tr '\n' ' ')"
+else
+    say "dependabot.yml: none"
+fi
+if [ -n "$ON_GITHUB" ]; then
+say "PRs ever opened, by ecosystem (count, ecosystem, newest):"
+if capture gh pr list --author 'app/dependabot' --state all --limit 300 --json headRefName,createdAt; then
+    printf '%s' "$OUT" | jq -r 'map({eco: (.headRefName | split("/")[1]), at: .createdAt[0:10]}) | group_by(.eco)[] | "\(length) \(.[0].eco) newest \(map(.at) | max)"' | indent
+else
+    cant "dependabot PR history" "$ERR"
+fi
+say "open PRs:"
+if capture gh pr list --author 'app/dependabot' --state open; then
+    printf '%s' "$OUT" | indent
+else
+    cant "open dependabot PRs" "$ERR"
+fi
+say "open alerts (ecosystem, severity, count):"
+if [ "$ALERTS_STATUS" = 204 ]; then
+    if capture gh api 'repos/{owner}/{repo}/dependabot/alerts?state=open&per_page=100' --jq '.[] | "\(.dependency.package.ecosystem) \(.security_advisory.severity)"'; then
+        printf '%s\n' "$OUT" | grep -v '^$' | sort | uniq -c | indent
+    else
+        cant "dependabot alerts" "$ERR"
+    fi
+elif [ "$ALERTS_STATUS" = 404 ]; then
+    say "  skipped: alerts are switched off"
+else
+    say "  skipped: the alerts setting couldn't be read"
+fi
+fi
+fi
+
+# ---------------------------------------------------------------- github actions
+if [ -n "$WORKFLOWS" ]; then
+    hdr "github actions"
+    # shellcheck disable=SC2086
+    NO_PERMS=$(grep -L '^permissions:' $WORKFLOWS 2>/dev/null | tr '\n' ' ')
+    say "no permissions block: ${NO_PERMS:-none}"
+    # shellcheck disable=SC2086
+    grep -hE '^[ -]*uses:' $WORKFLOWS | sed -E 's/^[ -]*uses:[ ]*//; s/["'\'']//g' | sort -u > "$TMPD/uses"
+    while read -r ref comment; do
+        action=${ref%%@*}; pin=${ref#*@}
+        case "$action" in ./*|docker://*) continue ;; esac
+        repo=$(printf '%s' "$action" | cut -d/ -f1-2)
+        version=$(printf '%s' "$comment" | sed -E 's/^#[ ]*//')
+        if printf '%s' "$pin" | grep -qE '^[0-9a-f]{40}$'; then pinned="sha, comment says ${version:-nothing}"; else pinned="NOT PINNED ($pin)"; version="$pin"; fi
+        major=$(printf '%s' "$version" | sed -E 's/^(v?[0-9]+)\..*/\1./')
+        if capture gh api "repos/$repo/releases?per_page=100"; then
+            latest=$(printf '%s' "$OUT" | jq -r '[.[] | select(.draft | not) | select(.prerelease | not)][0] // {} | "\(.tag_name // "no releases") (\(.published_at[0:10] // "?"))"')
+            inmajor=$(printf '%s' "$OUT" | jq -r --arg p "$major" '[.[] | select(.draft | not) | select(.prerelease | not) | select(.tag_name | startswith($p))][0] // {} | "\(.tag_name // "?") (\(.published_at[0:10] // "?"))"')
+            advisories=$(gh api "/advisories?ecosystem=actions&affects=$repo" --jq '[.[].ghsa_id] | join(" ")' 2>/dev/null)
+            say "  $action: $pinned; newest in ${major}x: $inmajor; newest: $latest; advisories for any version: ${advisories:-none}"
+        else
+            say "  $action: $pinned"
+            cant "releases of $repo" "$ERR"
+        fi
+    done < "$TMPD/uses"
+fi
+
+# ---------------------------------------------------------------- images
+YAML_FILES=$( ( [ -f .gitlab-ci.yml ] && echo .gitlab-ci.yml; project_files '*stack*.yml'; project_files '*compose*.yml'; project_files '*compose*.yaml') | sort -u)
+: > "$TMPD/images"
+for f in $DOCKERFILES; do
+    # Stage names (FROM x AS name) are not images.
+    stages=$(grep -iE '^[ ]*FROM[ ].*[ ][Aa][Ss][ ]+' "$f" | sed -E 's/.*[ ][Aa][Ss][ ]+([^ ]+).*/\1/')
+    grep -nE '^[ ]*FROM[ ]' "$f" | while IFS= read -r line; do
+        ref=$(printf '%s' "${line#*:}" | sed -E 's/^[ ]*FROM[ ]+(--[^ ]+[ ]+)*//; s/[ ]+[Aa][Ss][ ].*//; s/[ ]+$//')
+        printf '%s\n' "$stages" | grep -qx "$ref" && continue
+        printf '%s:%s\t%s\n' "$f" "${line%%:*}" "$ref"
+    done >> "$TMPD/images"
+done
+for f in $YAML_FILES; do
+    # image: and name: keys, and bare "- image:tag" list items (GitLab services).
+    grep -nE '^[ ]*(-[ ]+)?(image|name):[ ]*[^ ]|^[ ]*-[ ]+["'\'']?[a-z$][a-z0-9./_${}-]*:[A-Za-z0-9._${}-]+(@sha256:[0-9a-f]+)?["'\'']?[ ]*$' "$f" | while IFS= read -r line; do
+        text=${line#*:}
+        ref=$(printf '%s' "$text" | sed -E 's/^[ ]*(-[ ]+)?((image|name):)?[ ]*//; s/[ ]*#.*//; s/["'\'']//g; s/[ ]+$//')
+        # name: keys that aren't images (job names and the like) have no tag, digest or slash.
+        if printf '%s' "$text" | grep -qE 'name:' && ! printf '%s' "$ref" | grep -qE '[:/@]'; then continue; fi
+        [ -n "$ref" ] && printf '%s:%s\t%s\n' "$f" "${line%%:*}" "$ref"
+    done >> "$TMPD/images"
+done
+if [ -s "$TMPD/images" ]; then
+    hdr "images (where, image, pin, Docker Hub date, digest still current?)"
+    NODE_IMAGE=""
+    while IFS="$(printf '\t')" read -r where ref; do
+        case "$ref" in *'$'*) say "  $where  $ref  (named by a variable)"; continue ;; esac
+        name=${ref%%@*}; digest=""
+        printf '%s' "$ref" | grep -q '@sha256:' && digest=${ref#*@}
+        tag=""
+        case "$name" in *:*) tag=${name##*:}; name=${name%:*} ;; esac
+        case "$name" in node|library/node) NODE_IMAGE=1 ;; esac
+        if [ -z "$tag" ] && [ -n "$digest" ]; then
+            say "  $where  $name  (pinned by digest only: no tag, so the version isn't visible)"
+            continue
+        fi
+        [ -z "$tag" ] && tag=latest && name="$name (no tag, so latest)"
+        when=$(hub_updated "${name%% *}" "$tag")
+        if [ -z "$digest" ]; then
+            say "  $where  ${name}:$tag  (no digest; tag updated $when)"
+        else
+            current=""
+            if have docker; then
+                current=$(docker buildx imagetools inspect "${name%% *}:$tag" 2>/dev/null </dev/null | awk '/^Digest:/ {print $2}')
+            fi
+            if [ -z "$current" ]; then state="couldn't compare"
+            elif [ "$current" = "$digest" ]; then state="digest is the tag's current one"
+            else state="digest is OLD: the tag now points at $current"
+            fi
+            say "  $where  ${name}:$tag  (digest; tag updated $when; $state)"
+        fi
+    done < "$TMPD/images"
+    if [ -n "$NODE_IMAGE" ]; then
+        say "node majors still in support (lts date, or null for never LTS; end of life):"
+        node_schedule | jq -r 'to_entries[] | select(.value.end > (now | todate)) | "\(.key) lts=\(.value.lts) end=\(.value.end)"' | indent
+    fi
+fi
+
+# ---------------------------------------------------------------- dockerfile build steps
+for f in $DOCKERFILES; do
+    hdr "dockerfile $f"
+    if grep -qE '^[ ]*COPY[ ]+(--[^ ]+[ ]+)*\.[ ]' "$f"; then
+        say "copies the whole folder (COPY . ...): yes"
+        if [ -f .dockerignore ]; then
+            say "git-ignored top-level files and folders that no .dockerignore line matches (names only, never opened):"
+            git ls-files --others --ignored --exclude-standard --directory 2>/dev/null | sed 's|/$||' | grep -v / > "$TMPD/ignored"
+            while read -r ignored; do
+                matched=""
+                while read -r pat; do
+                    pat=${pat#/}; pat=${pat%/}
+                    case "$pat" in ''|'#'*|'!'*) continue ;; esac
+                    # shellcheck disable=SC2254
+                    case "$ignored" in $pat) matched=1; break ;; esac
+                done < .dockerignore
+                [ -z "$matched" ] && say "$ignored"
+            done < "$TMPD/ignored" | indent
+        else
+            say "  .dockerignore: none"
+        fi
+    else
+        say "copies the whole folder (COPY . ...): no"
+    fi
+    awk '
+        /^[ ]*FROM[ ]/ { innode = ($0 ~ /node:/); if (innode) { seen=1; print "node stage: " $0 }; next }
+        innode && /^[ ]*COPY/ && /package/ { print "  copies package files: " $0; if ($0 ~ /\.npmrc/) npmrc=1 }
+        innode && /npm (ci|install)/ { print "  installs with: " ($0 ~ /npm ci/ ? "npm ci" : "npm install") }
+        END { if (seen && npmrc != 1) print "  .npmrc copied into the node stage: NO" }
+    ' "$f"
+    grep -nE -- '--build-arg|ARG .*(KEY|TOKEN|PASSWORD|SECRET)|--mount=type=secret' "$f" | sed 's/^/  credentials line: /'
+done
+if [ -f .gitlab-ci.yml ] && grep -qE -- '--build-arg [A-Z_]*(KEY|TOKEN|PASSWORD|SECRET|USERNAME)|--secret' .gitlab-ci.yml; then
+    hdr "gitlab ci build credentials"
+    grep -nE -- '--build-arg [A-Z_]*(KEY|TOKEN|PASSWORD|SECRET|USERNAME)|--secret' .gitlab-ci.yml | indent
+fi
+
+# ---------------------------------------------------------------- the app's stack (Laravel)
+RUNNER=""; STACK_UP=""; HAS_VENDOR=""; HAS_NODE_MODULES=""
+[ -f vendor/autoload.php ] && HAS_VENDOR=1
+[ -d node_modules ] && [ -n "$(ls node_modules 2>/dev/null)" ] && HAS_NODE_MODULES=1
+if [ -n "$HAS_COMPOSER" ]; then
+    hdr "how the app runs"
+    if [ -f compose.dev.yml ]; then RUNNER=bothy
+    elif [ -f .lando.yml ]; then RUNNER=lando
+    fi
+    say "runner: ${RUNNER:-neither bothy nor lando}"
+    BOTHY_LS=""; LANDO_APPS=""
+    have bothy && BOTHY_LS=$(bothy ls 2>/dev/null)
+    if have lando; then
+        # lando can create a .ssh folder wherever it runs. A lando app has its
+        # own already; for anything else, run it in the scratch folder.
+        if [ "$RUNNER" = lando ]; then
+            LANDO_APPS=$(lando list --format json 2>/dev/null | jq -r '[.[] | select(.running) | .app] | unique | join(" ")' 2>/dev/null)
+        else
+            LANDO_APPS=$(cd "$TMPD" && lando list --format json 2>/dev/null | jq -r '[.[] | select(.running) | .app] | unique | join(" ")' 2>/dev/null)
+        fi
+    fi
+    say "bothy ls: $(printf '%s' "$BOTHY_LS" | tr '\n' ' ')"
+    say "lando running apps: ${LANDO_APPS:-none}"
+    case "$RUNNER" in
+        bothy) printf '%s' "$BOTHY_LS" | grep -q "$(basename "$PWD")" && STACK_UP=1 ;;
+        lando)
+            LANDO_NAME=$(grep -E '^name:' .lando.yml | head -1 | sed 's/^name:[ ]*//')
+            printf ' %s ' "$LANDO_APPS" | grep -q " $LANDO_NAME " && STACK_UP=1 ;;
+    esac
+    say "this app's stack up: $(yn "$STACK_UP")"
+    if [ "$RUNNER" = bothy ] && [ -n "$LANDO_APPS" ]; then say "PORT CLASH: lando is running while this app uses bothy"; fi
+    if [ "$RUNNER" = lando ] && [ -n "$BOTHY_LS" ] && ! printf '%s' "$BOTHY_LS" | grep -q 'No bothy projects running'; then say "PORT CLASH: bothy is running while this app uses lando"; fi
+    say "vendor/ installed: $(yn "$HAS_VENDOR")"
+    [ -n "$HAS_NPM" ] && say "node_modules on the Mac: $(yn "$HAS_NODE_MODULES")"
+fi
+
+app() { "$RUNNER" "$@"; }
+
+# ---------------------------------------------------------------- composer
+if [ -n "$HAS_COMPOSER" ]; then
+    hdr "composer"
+    say "composer.lock committed: $(git ls-files composer.lock | grep -q . && echo yes || echo NO)"
+    say "allow-plugins: $(jq -c '.config["allow-plugins"] // "not set"' composer.json)"
+    say "cooldown in composer.json: $(jq -c '.config.policy.cooldown // "none"' composer.json)"
+    say "repositories: $(jq -c '[.repositories // [] | .[] | .url // .type]' composer.json)"
+    say "laravel/boost required (composer update rewrites Boost's files): $(jq -r '(.require + (."require-dev" // {})) | has("laravel/boost")' composer.json)"
+    say "php constraint: $(jq -r '.require.php // "none"' composer.json); platform pin: $(jq -r '.config.platform.php // "none"' composer.json)"
+    if [ -f .github/dependabot.yml ]; then
+        for url in $(jq -r '.repositories // [] | .[] | select(.type == "composer") | .url' composer.json); do
+            if grep -qF "$url" .github/dependabot.yml; then say "dependabot registry for $url: yes"; else say "dependabot registry for $url: NO"; fi
+        done
+    fi
+    if [ -z "$RUNNER" ]; then
+        cant "composer checks" "no bothy or lando setup, so no container to run Composer in"
+    elif [ -z "$STACK_UP" ]; then
+        cant "composer checks" "the $RUNNER stack is not running"
+    else
+        if capture app composer --version; then
+            say "in the container: $(printf '%s\n' "$OUT" | grep -E '^(Composer|PHP) version' | tr '\n' ' ')"
+        else
+            cant "composer version" "$ERR"
+        fi
+        # --locked: audit and compare what is committed, whether or not vendor/ is installed.
+        capture app composer audit --locked --format=json
+        if json_ok '.advisories'; then
+            say "audit of composer.lock (severity, package, count):"
+            printf '%s' "$OUT" | jq -r '.advisories[][] | "\(.severity) \(.packageName)"' | sort | uniq -c | indent
+            say "abandoned: $(printf '%s' "$OUT" | jq -c '.abandoned')"
+        else
+            cant "composer audit" "$ERR"
+        fi
+        capture app composer outdated --locked --cooldown-period=0 --format=json
+        if json_ok '.locked'; then
+            say "outdated in composer.lock (cooldown ignored; direct marked *):"
+            jq -r '(.require + (."require-dev" // {})) | keys[]' composer.json > "$TMPD/direct"
+            printf '%s' "$OUT" | jq -r '.locked[] | "\(.name) \(.version) -> \(.latest) \(."latest-status")"' | while read -r pkg rest; do
+                if grep -qx "$pkg" "$TMPD/direct"; then say "* $pkg $rest"; else say "  $pkg $rest"; fi
+            done | indent
+        else
+            cant "composer outdated" "$ERR"
+        fi
+        if [ -z "$HAS_VENDOR" ]; then
+            cant "database" "vendor/ is not installed, so artisan can't run"
+            cant "GET routes" "vendor/ is not installed, so artisan can't run"
+        else
+            capture app artisan migrate:status
+            if printf '%s' "$OUT" | grep -q 'Migration table not found'; then
+                say "database: EMPTY (migration table not found)"
+            elif [ "$STATUS" = 0 ]; then
+                say "database: $(printf '%s\n' "$OUT" | grep -c ' Ran') migrations ran, $(printf '%s\n' "$OUT" | grep -c ' Pending') pending"
+            else
+                cant "database" "$ERR"
+            fi
+            capture app artisan route:list --method=GET --json
+            if json_ok 'type == "array"'; then
+                say "parameterless GET routes:"
+                printf '%s' "$OUT" | jq -r '.[] | select(.uri | test("\\{") | not) | "/\(.uri | ltrimstr("/"))"' | grep -vE '^/(_|livewire|flux|horizon|up$|storage|sanctum|oauth|\.well-known|api/)' | indent
+            else
+                cant "GET routes" "$ERR"
+            fi
+        fi
+        if [ "$RUNNER" = lando ] && grep -qE '^  node:' .lando.yml; then
+            node_v=$(app ssh -s node -c 'node --version' 2>/dev/null | tail -1)
+            npm_v=$(app ssh -s node -c 'npm --version' 2>/dev/null | tail -1)
+            vite_needs=$(app ssh -s node -c 'cat /app/node_modules/vite/package.json' 2>/dev/null | jq -r '.engines.node // empty' 2>/dev/null)
+            say "lando node service: node ${node_v:-?}, npm ${npm_v:-?}; vite needs node ${vite_needs:-? (vite not installed in the container)}"
+        fi
+    fi
+fi
+
+# ---------------------------------------------------------------- npm
+if [ -n "$HAS_NPM" ]; then
+    hdr "npm"
+    say "on the Mac: npm $(npm --version 2>/dev/null), node $(node --version 2>/dev/null)"
+    for setting in min-release-age ignore-scripts allow-git; do
+        say ".npmrc $setting: $(grep -E "^$setting=" .npmrc 2>/dev/null || echo MISSING)"
+    done
+    say "package-lock.json committed: $(git ls-files package-lock.json | grep -q . && echo yes || echo NO); lockfileVersion $(jq -r '.lockfileVersion' package-lock.json 2>/dev/null)"
+    # npm audit reads the lock file, so it works without node_modules.
+    capture npm audit --json
+    if json_ok '.metadata.vulnerabilities'; then
+        say "audit of package-lock.json: $(printf '%s' "$OUT" | jq -c '.metadata.vulnerabilities')"
+    else
+        cant "npm audit" "$ERR"
+    fi
+    if [ -z "$HAS_NODE_MODULES" ]; then
+        if [ "$RUNNER" = lando ]; then
+            cant "npm outdated" "node_modules isn't installed on the Mac (under lando it lives in the container)"
+        else
+            cant "npm outdated" "node_modules isn't installed on the Mac"
+        fi
+    else
+        capture npm outdated --json
+        if json_ok 'type == "object"'; then
+            say "outdated (current, wanted, latest):"
+            printf '%s' "$OUT" | jq -r 'to_entries[] | "\(.key) \(.value.current) \(.value.wanted) \(.value.latest)"' | indent
+        else
+            cant "npm outdated" "$ERR"
+        fi
+    fi
+fi
+
+# ---------------------------------------------------------------- go
+if [ -n "$HAS_GO" ]; then
+    hdr "go"
+    if ! have go; then
+        cant "go checks" "go is not installed"
+    else
+        LATEST_GO=$(curl -s 'https://go.dev/dl/?mode=json' | jq -r '.[0].version' 2>/dev/null)
+        say "machine go: $(go version | awk '{print $3}'); latest release: ${LATEST_GO:-?}"
+        if have govulncheck; then
+            say "govulncheck x/vuln: $(go version -m "$(command -v govulncheck)" | awk '$1 == "mod" && $2 == "golang.org/x/vuln" {print $3}'); latest: $(go list -m -f '{{.Version}}' golang.org/x/vuln@latest 2>/dev/null)"
+        else
+            cant "govulncheck" "govulncheck is not installed"
+        fi
+        GO_LINE=$(awk '$1 == "go" {print $2}' go.mod)
+        TOOLCHAIN_LINE=$(awk '$1 == "toolchain" {print $2}' go.mod)
+        say "go.mod: go ${GO_LINE:-?}; toolchain ${TOOLCHAIN_LINE:-none}"
+        REQUIRES=$(go list -m all 2>/dev/null | tail -n +2 | wc -l | tr -d ' ')
+        say "modules required: $REQUIRES; replace/exclude lines: $(grep -cE '^(replace|exclude)[ (]' go.mod)"
+        if [ "$REQUIRES" = 0 ]; then
+            say "go.sum: not needed (no requirements)"
+        else
+            say "go.sum committed: $(git ls-files go.sum | grep -q . && echo yes || echo NO)"
+        fi
+        say "go env: $(go env -json GOFLAGS GOSUMDB GONOSUMDB GOINSECURE GOPROXY GOPRIVATE | jq -r 'to_entries | map("\(.key)=\(.value)") | join(" ")')"
+        if [ -n "$WORKFLOWS" ]; then
+            say "workflow go-version lines:"
+            # shellcheck disable=SC2086
+            grep -HnE 'go-version' $WORKFLOWS | indent
+            # shellcheck disable=SC2086
+            if grep -qE 'go-version-file:[ ]*["'\'']?go\.mod' $WORKFLOWS; then
+                say "  so CI builds with go.mod's ${TOOLCHAIN_LINE:-go$GO_LINE} (latest is ${LATEST_GO:-?})"
+            fi
+            say "workflow pinned go tools:"
+            # shellcheck disable=SC2086
+            grep -HnE 'go (run|install) [^ ]+@' $WORKFLOWS | indent
+            # shellcheck disable=SC2086
+            VERIFY=$(grep -l 'go mod verify' $WORKFLOWS 2>/dev/null | tr '\n' ' ')
+            say "workflows that run go mod verify: ${VERIFY:-none}"
+        fi
+        say "outdated direct modules:"
+        go list -u -m -f '{{if and .Update (not .Indirect)}}{{.Path}} {{.Version}} -> {{.Update.Version}}{{end}}' all 2>/dev/null | grep -v '^$' | indent
+        say "retracted versions in use:"
+        go list -m -u -retracted all 2>/dev/null | grep '(retracted)' | indent
+        if capture go vet ./...; then say "go vet: clean"; else say "go vet:"; printf '%s\n' "$OUT" "$(cat "$TMPD/err")" | grep -v '^$' | head -20 | indent; fi
+        : > "$TMPD/goids"
+        if have govulncheck; then
+            capture govulncheck ./...
+            if printf '%s' "$OUT" | grep -qE 'Symbol Results|No vulnerabilities found'; then
+                say "govulncheck (source, with the machine's go):"
+                printf '%s\n' "$OUT" | indent
+                printf '%s\n' "$OUT" | grep -oE 'GO-[0-9]{4}-[0-9]+' >> "$TMPD/goids"
+            else
+                cant "govulncheck" "$ERR"
+            fi
+            # What actually ships: scan the latest release's binary, built with CI's Go.
+            if [ -z "$ON_GITHUB" ]; then
+                :
+            elif capture gh release view --json tagName,assets; then
+                REL_TAG=$(printf '%s' "$OUT" | jq -r .tagName)
+                ASSET=$(printf '%s' "$OUT" | jq -r '.assets[].name' | grep -iE '(linux|darwin).*(amd64|arm64|x86_64)' | grep -viE '\.(sha256|sha512|txt|sig|pem|sbom|json|deb|rpm)$|checksums' | head -1)
+                if [ -z "$ASSET" ]; then
+                    say "latest release $REL_TAG: no binary asset to scan"
+                elif gh release download "$REL_TAG" --pattern "$ASSET" -D "$TMPD/rel" >/dev/null 2>&1; then
+                    BIN="$TMPD/rel/$ASSET"
+                    case "$ASSET" in
+                        *.tar.gz|*.tgz) mkdir -p "$TMPD/rel/x" && tar -xzf "$BIN" -C "$TMPD/rel/x" 2>/dev/null && BIN=$(find "$TMPD/rel/x" -type f -perm -u+x | head -1) ;;
+                        *.zip) mkdir -p "$TMPD/rel/x" && unzip -q "$BIN" -d "$TMPD/rel/x" 2>/dev/null && BIN=$(find "$TMPD/rel/x" -type f -perm -u+x | head -1) ;;
+                    esac
+                    say "latest release $REL_TAG ($ASSET) was built with: $(go version -m "$BIN" 2>/dev/null | head -1 | awk '{print $2}')"
+                    capture govulncheck -mode binary "$BIN"
+                    if printf '%s' "$OUT" | grep -qE 'Symbol Results|No vulnerabilities found|affected by'; then
+                        say "govulncheck of that binary:"
+                        printf '%s\n' "$OUT" | grep -E '^Vulnerability #|^Your code|No vulnerabilities found|Fixed in|Found in' | indent
+                        printf '%s\n' "$OUT" | grep -oE 'GO-[0-9]{4}-[0-9]+' >> "$TMPD/goids"
+                    else
+                        cant "govulncheck of the release binary" "$ERR"
+                    fi
+                else
+                    cant "release binary" "couldn't download $ASSET from $REL_TAG"
+                fi
+            else
+                say "latest release: none (or: $ERR)"
+            fi
+        fi
+        if [ -s "$TMPD/goids" ]; then
+            say "severity of each GO id (GO id, GHSA, severity):"
+            sort -u "$TMPD/goids" > "$TMPD/goids.u"
+            while read -r id; do
+                aliases=$(curl -s "https://vuln.go.dev/ID/$id.json" | jq -r '.aliases // [] | join(" ")' 2>/dev/null)
+                ghsa=$(printf '%s\n' $aliases | grep '^GHSA-' | head -1)
+                cve=$(printf '%s\n' $aliases | grep '^CVE-' | head -1)
+                sev=""
+                [ -n "$ghsa" ] && sev=$(gh api "/advisories/$ghsa" --jq .severity 2>/dev/null)
+                if [ -z "$sev" ] && [ -n "$cve" ]; then
+                    found=$(gh api "/advisories?cve_id=$cve" --jq '.[0] // empty | "\(.ghsa_id) \(.severity)"' 2>/dev/null)
+                    [ -n "$found" ] && ghsa=${found% *} && sev=${found#* }
+                fi
+                say "  $id ${ghsa:-no GHSA} ${sev:-not in the GitHub advisory database}"
+            done < "$TMPD/goids.u"
+        fi
+    fi
+fi
+
+# ---------------------------------------------------------------- tags and changelog
+hdr "tags and changelog"
+TAGS=$(git tag --sort=-v:refname | head -5)
+if [ -n "$TAGS" ]; then
+    say "newest tags: $(printf '%s' "$TAGS" | tr '\n' ' ')"
+    say "commits since $(printf '%s\n' "$TAGS" | head -1): $(git rev-list --count "$(printf '%s\n' "$TAGS" | head -1)..HEAD" 2>/dev/null)"
+else
+    say "newest tags: none"
+fi
+if [ -f CHANGELOG.md ]; then
+    for t in $TAGS; do
+        if grep -qF "${t#v}" CHANGELOG.md; then say "  $t in CHANGELOG: yes"; else say "  $t in CHANGELOG: NO"; fi
+    done
+else
+    say "CHANGELOG.md: none"
+fi
+
+# ---------------------------------------------------------------- summary
+hdr "summary"
+if [ "$FAILED" = 0 ]; then
+    say "every check ran"
+else
+    say "$FAILED check(s) COULD NOT RUN. None of these is a clean result: each is a finding of its own."
+    printf '%s' "$FAILED_LIST"
+fi
