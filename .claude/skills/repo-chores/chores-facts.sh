@@ -151,6 +151,60 @@ major_prefix() { case "$1" in 0.*) printf '%s.' "$(printf '%s' "$1" | cut -d. -f
 # ver_le A B: is version A at or below version B? (numeric parts only)
 ver_le() { jq -en --arg a "$1" --arg b "$2" 'def v: [scan("[0-9]+") | tonumber]; ($a | v) <= ($b | v)' >/dev/null 2>&1; }
 
+# fix_sentence NEEDS NOFIX PREFIX INMAJOR NEWEST REGISTRY: where the fix for a
+# package's advisories lies, compared with the newest release in its major.
+fix_sentence() {
+    local needs=$1 nofix=$2 prefix=$3 inm=$4 newest=$5 registry=$6 fix
+    if [ "$needs" = none ]; then fix="no fix released"
+    elif [ "$inm" != "?" ] && [ "$inm" != none ] && ver_le "$needs" "$inm"; then fix="fixes need $needs; newest in ${prefix}x is $inm: within the major"
+    elif [ "$newest" != "?" ] && ! ver_le "$needs" "$newest"; then fix="fixes need $needs, but no release on $registry has them (newest $newest)"
+    elif [ "$inm" = "?" ]; then fix="fixes need $needs; newest versions COULD NOT CHECK"
+    else fix="fixes need $needs; newest in ${prefix}x is $inm: NEEDS A MAJOR (newest $newest)"
+    fi
+    [ "$nofix" != 0 ] && [ "$needs" != none ] && fix="$fix; $nofix with no fix released"
+    printf '%s' "$fix"
+}
+
+# Packagist: the newest stable release starting with PREFIX, and the newest
+# of all, each published at least DAYS days ago (Composer's cooldown).
+packagist_newest() {
+    local out
+    out=$(curl -sf "https://repo.packagist.org/p2/$1.json") || return 1
+    printf '%s' "$out" | jq -r --arg p "$1" --arg prefix "$2" --arg days "$3" '
+        def newest($q): map(select(startswith($q))) | sort_by(split(".") | map(tonumber)) | last // "none";
+        (now - ($days | tonumber) * 86400) as $cutoff
+        | [.packages[$p][]
+           | select(.version_normalized | test("^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$"))
+           | select(($days | tonumber) == 0 or ((.time // "") | sub("\\+00:00$"; "Z") | fromdateiso8601? // 0) <= $cutoff)
+           | .version | ltrimstr("v")]
+        | "\(newest($prefix)) \(newest(""))"'
+}
+
+# For each package composer audit flags: name, locked version, advisories,
+# the fix for them all (the upper bound of the affected range the locked
+# version is in), how many have no fix, and the severities.
+COMPOSER_FIXES_JQ='
+def v: [scan("[0-9]+") | tonumber];
+def within($cur): all(.[];
+    if startswith(">=") then ($cur | v) >= (.[2:] | v)
+    elif startswith("<=") then ($cur | v) <= (.[2:] | v)
+    elif startswith(">") then ($cur | v) > (.[1:] | v)
+    elif startswith("<") then ($cur | v) < (.[1:] | v)
+    elif startswith("!=") then true
+    else ($cur | v) == (ltrimstr("=") | v) end);
+(($lock[0].packages // []) + ($lock[0]["packages-dev"] // []) | map({key: .name, value: (.version | ltrimstr("v"))}) | from_entries) as $locked
+| .advisories | to_entries[] | .key as $pkg | ($locked[$pkg] // "?") as $cur
+| [.value[] | .affectedVersions | [splits("\\|+")] | map(select(length > 0) | [splits("[, ]+")] | map(select(length > 0)))
+   | (map(select(within($cur))) | first) as $r
+   | if $r == null then "unknown"
+     else ([$r[] | select(startswith("<") and (startswith("<=") | not)) | .[1:]] | first)
+          // ([$r[] | select(startswith("<=")) | "le:" + .[2:]] | first) // "none" end] as $fixes
+| [$pkg, $cur, (.value | length | tostring),
+   ([$fixes[] | select(test("^[0-9]"))] | sort_by(v) | last // "none"),
+   ($fixes | map(select(. == "none" or startswith("le:"))) | length | tostring),
+   ([$fixes[] | select(startswith("le:")) | .[3:]] | sort_by(v) | last // "-"),
+   (.value | map(.severity // "unknown") | group_by(.) | map("\(.[0]) \(length)") | join(", "))] | @tsv'
+
 # Does $OUT parse as JSON and satisfy the jq test?
 json_ok() { printf '%s' "$OUT" | jq -e "$1" >/dev/null 2>&1; }
 
@@ -486,6 +540,27 @@ if [ -n "$HAS_COMPOSER" ]; then
             say "audit of composer.lock (severity, package, count):"
             printf '%s' "$OUT" | jq -r '.advisories[][] | "\(.severity) \(.packageName)"' | sort | uniq -c | indent
             say "abandoned: $(printf '%s' "$OUT" | jq -c '.abandoned')"
+            if printf '%s' "$OUT" | jq -e '.advisories | length > 0' >/dev/null 2>&1; then
+                CD_DAYS=$(jq -r '.config.policy.cooldown.period // ""' composer.json | sed -nE 's/^([0-9]+) days?$/\1/p')
+                CD_DAYS=${CD_DAYS:-0}
+                if [ "$CD_DAYS" = 0 ]; then CD_NOTE="no cooldown set"; else CD_NOTE="older than the ${CD_DAYS}-day cooldown"; fi
+                say "vulnerable packages (advisories and severities; the version that fixes them all; newest in its major, $CD_NOTE):"
+                printf '%s' "$OUT" | jq -r --slurpfile lock composer.lock "$COMPOSER_FIXES_JQ" > "$TMPD/cvulns" 2>/dev/null
+                while IFS="$(printf '\t')" read -r pkg ver count needs nofix upto sev; do
+                    prefix=$(major_prefix "$ver")
+                    inm=$(cached $DAY $DAY "packagist-$pkg-$prefix-$CD_DAYS" packagist_newest "$pkg" "$prefix" "$CD_DAYS") || inm="? ?"
+                    newest=${inm#* }; inm=${inm% *}
+                    # An advisory whose range ends "<=X" names no fixed version: say so, rather than "no fix".
+                    if [ "$upto" != - ] && [ "$needs" = none ]; then
+                        fix="affected up to and including $upto, no fixed version named; newest in ${prefix}x is $inm, newest $newest"
+                    elif [ "$upto" != - ]; then
+                        fix="$(fix_sentence "$needs" 0 "$prefix" "$inm" "$newest" Packagist); $nofix affected up to and including $upto, no fixed version named"
+                    else
+                        fix=$(fix_sentence "$needs" "$nofix" "$prefix" "$inm" "$newest" Packagist)
+                    fi
+                    say "$pkg $ver: $count ($sev); $fix"
+                done < "$TMPD/cvulns" | indent
+            fi
             printf '%s' "$OUT" | jq -r '.advisories[][] | [(.cve // ([.sources[]?.remoteId | select(startswith("GHSA-"))][0]) // ((.link // "") | capture("(?<g>GHSA-[a-z0-9-]+)")? | .g) // empty), "composer \(.packageName) \(.severity)"] | select(.[0] != null) | @tsv' >> "$VULNS" 2>/dev/null
         else
             cant "composer audit" "$ERR"
@@ -541,6 +616,13 @@ if [ -n "$HAS_NPM" ]; then
     capture npm audit --json
     if json_ok '.metadata.vulnerabilities'; then
         say "audit of package-lock.json: $(printf '%s' "$OUT" | jq -c '.metadata.vulnerabilities')"
+        if printf '%s' "$OUT" | jq -e '.vulnerabilities | length > 0' >/dev/null 2>&1; then
+            say "vulnerable packages (severity, direct or not, affected range; npm's own fix):"
+            printf '%s' "$OUT" | jq -r '.vulnerabilities[] | "\(.name) \(.severity), \(if .isDirect then "direct" else "indirect" end), affected \(.range); " + (.fixAvailable
+                | if . == true then "fix within the package.json ranges"
+                  elif . == false then "no fix released"
+                  else "fix needs \(.name) \(.version)" + (if .isSemVerMajor then ": NEEDS A MAJOR" else "" end) end)' | indent
+        fi
         printf '%s' "$OUT" | jq -r '[.vulnerabilities[] | .via[] | objects | [(.url | split("/") | last), "npm \(.name) \(.severity)"]] | unique[] | @tsv' >> "$VULNS" 2>/dev/null
     else
         cant "npm audit" "$ERR"
@@ -637,13 +719,7 @@ if [ -n "$HAS_PY" ]; then
                 inm=$(cached $DAY $DAY "pypi-$pkg-$prefix-$EXCL_DAYS" pypi_newest "$pkg" "$prefix" "$EXCL_DAYS") || inm="? ?"
                 newest=${inm#* }; inm=${inm% *}
                 sev=$(cached $DAY $DAY "pip-severities-$pkg-$ver" pip_severities "$pkg" "$ver") || sev="severities COULD NOT CHECK"
-                if [ "$needs" = none ]; then fix="no fix released"
-                elif [ "$inm" != "?" ] && [ "$inm" != none ] && ver_le "$needs" "$inm"; then fix="fixes need $needs; newest in ${prefix}x is $inm: within the major"
-                elif [ "$newest" != "?" ] && ! ver_le "$needs" "$newest"; then fix="fixes need $needs, but no release on PyPI has them (newest $newest)"
-                else fix="fixes need $needs; newest in ${prefix}x is $inm: NEEDS A MAJOR (newest $newest)"
-                fi
-                [ "$nofix" != 0 ] && [ "$needs" != none ] && fix="$fix; $nofix with no fix released"
-                say "$pkg $ver: $count ($sev); $fix"
+                say "$pkg $ver: $count ($sev); $(fix_sentence "$needs" "$nofix" "$prefix" "$inm" "$newest" PyPI)"
             done < "$TMPD/pyvulns" | indent
             printf '%s' "$OUT" | jq -r '.vulnerabilities[] | [(((.aliases // []) + [.id]) | map(select(startswith("CVE-"))) | first) // (((.aliases // []) + [.id]) | map(select(startswith("GHSA-"))) | first) // .id, "python \(.dependency.name)"] | @tsv' >> "$VULNS"
         else

@@ -29,7 +29,7 @@ Loaded for a project with a `package.json`. In a Laravel app these are usually b
   allow-git=none
   ```
 - `package-lock.json` is committed: `git ls-files package-lock.json`
-- vulnerabilities: `npm audit --json | jq .metadata.vulnerabilities`
+- vulnerabilities: `npm audit --json | jq .metadata.vulnerabilities`. The fact sheet lists each vulnerable package with npm's own fix: "fix within the package.json ranges" is routine (`npm update` of the direct package that pulls it in); "fix needs <package> <version>: NEEDS A MAJOR" goes to "Raise, don't bump"; "no fix released" means no bump helps.
 - outdated: `npm outdated`. "Wanted" is the newest version inside the `package.json` range (routine); a "Latest" with a higher major than "Wanted" is a major bump (raise it, see the main skill).
 - **Node in the Dockerfile.** If a Dockerfile builds the frontend (`FROM node:<major>...`), that major should be a Node LTS still in support. Check it against Node's schedule:
 
