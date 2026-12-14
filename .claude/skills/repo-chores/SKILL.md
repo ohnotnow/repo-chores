@@ -26,6 +26,7 @@ The language-specific steps live in playbooks, one file per ecosystem. The share
 | `go.mod` | `playbooks/go.md` |
 | `composer.json` | `playbooks/composer.md` |
 | `package.json` | `playbooks/npm.md` |
+| `pyproject.toml`, `requirements*.txt`, `setup.py`, `Pipfile` | `playbooks/python.md` |
 
 A project can need more than one. If a project has a manifest with no playbook yet (`pyproject.toml`, `Cargo.toml`...), say so in the report, apply the user's hardening for that tool from their global CLAUDE.md, and do the general steps only.
 

@@ -83,7 +83,7 @@ capture() {
     OUT=$("$@" 2>"$TMPD/err" </dev/null)
     STATUS=$?
     ERR=$(grep -v '^[[:space:]]*$' "$TMPD/err" | head -1)
-    [ -z "$ERR" ] && ERR=$(printf '%s\n' "$OUT" | grep -iE 'error|exception|fatal|not found|no such' | head -1)
+    [ -z "$ERR" ] && ERR=$(grep -iE 'error|exception|fatal|not found|no such' <<< "$OUT" | head -1)
     [ -z "$ERR" ] && ERR="exit status $STATUS, no message"
     return $STATUS
 }
@@ -129,6 +129,27 @@ hub_date() { curl -sf "https://hub.docker.com/v2/repositories/$1/tags/$2" | jq -
 current_digest() { docker buildx imagetools inspect "$1" | awk '/^Digest:/ {print $2}'; }
 latest_go() { curl -sf 'https://go.dev/dl/?mode=json' | jq -r '.[0].version // empty'; }
 latest_xvuln() { go list -m -f '{{.Version}}' golang.org/x/vuln@latest; }
+
+# PyPI: the newest final, non-yanked release starting with PREFIX, and the
+# newest of all, each uploaded at least DAYS days ago (uv's exclude-newer).
+PYPI_NEWEST_JQ='
+def newest($p): map(select(startswith($p))) | sort_by(split(".") | map(tonumber)) | last // "none";
+(now - ($days | tonumber) * 86400) as $cutoff
+| [.releases | to_entries[]
+   | select(.key | test("^[0-9]+(\\.[0-9]+)*$"))
+   | select(.value | length > 0)
+   | select(all(.value[]; .yanked) | not)
+   | select(($days | tonumber) == 0 or ([.value[].upload_time_iso_8601 | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601] | min) <= $cutoff)
+   | .key]
+| "\(newest($prefix)) \(newest(""))"'
+pypi_newest() { local out; out=$(curl -sf "https://pypi.org/pypi/$1/json") || return 1; printf '%s' "$out" | jq -r --arg prefix "$2" --arg days "$3" "$PYPI_NEWEST_JQ"; }
+pip_severities() { local out; out=$(gh api "/advisories?ecosystem=pip&affects=$1@$2&per_page=100" --jq '[.[].severity] | group_by(.) | map("\(.[0]) \(length)") | join(", ")') || return 1; echo "${out:-not in the GitHub database}"; }
+uv_latest() { gh api repos/astral-sh/uv/releases/latest --jq .tag_name; }
+python_eol() { curl -sf https://endoflife.date/api/python.json | jq -r '.[] | select(.eol > (now | todate)) | "\(.cycle) end=\(.eol)"'; }
+# The part of a version that a routine bump keeps: "3." for 3.13.3, "0.75." for 0.75.0.
+major_prefix() { case "$1" in 0.*) printf '%s.' "$(printf '%s' "$1" | cut -d. -f1-2)" ;; *) printf '%s.' "${1%%.*}" ;; esac; }
+# ver_le A B: is version A at or below version B? (numeric parts only)
+ver_le() { jq -en --arg a "$1" --arg b "$2" 'def v: [scan("[0-9]+") | tonumber]; ($a | v) <= ($b | v)' >/dev/null 2>&1; }
 
 # Does $OUT parse as JSON and satisfy the jq test?
 json_ok() { printf '%s' "$OUT" | jq -e "$1" >/dev/null 2>&1; }
@@ -205,6 +226,8 @@ HAS_COMPOSER=""; HAS_NPM=""; HAS_GO=""
 [ -f composer.json ] && HAS_COMPOSER=1
 [ -f package.json ] && HAS_NPM=1
 [ -f go.mod ] && HAS_GO=1
+HAS_PY=""
+{ [ -f pyproject.toml ] || [ -n "$(ls requirements*.txt setup.py Pipfile 2>/dev/null)" ]; } && HAS_PY=1
 DOCKERFILES=$( (project_files 'Dockerfile*'; project_files '*.Dockerfile') | sort -u)
 WORKFLOWS=$(ls .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null)
 
@@ -212,6 +235,7 @@ hdr "manifests"
 say "composer.json: $(yn "$HAS_COMPOSER")"
 say "package.json:  $(yn "$HAS_NPM")"
 say "go.mod:        $(yn "$HAS_GO")"
+say "python:        $(yn "$HAS_PY")"
 DF_LIST=$(printf '%s' "$DOCKERFILES" | tr '\n' ' ')
 WF_LIST=$(printf '%s' "$WORKFLOWS" | tr '\n' ' ')
 say "Dockerfiles:   ${DF_LIST:-none}"
@@ -386,6 +410,7 @@ for f in $DOCKERFILES; do
         innode && /npm (ci|install)/ { print "  installs with: " ($0 ~ /npm ci/ ? "npm ci" : "npm install") }
         END { if (seen && npmrc != 1) print "  .npmrc copied into the node stage: NO" }
     ' "$f"
+    grep -nE 'uv (sync|pip install)|pip3? install' "$f" | sed 's/^/  python install: /'
     grep -nE -- '--build-arg|ARG .*(KEY|TOKEN|PASSWORD|SECRET)|--mount=type=secret' "$f" | sed 's/^/  credentials line: /'
 done
 if [ -f .gitlab-ci.yml ] && grep -qE -- '--build-arg [A-Z_]*(KEY|TOKEN|PASSWORD|SECRET|USERNAME)|--secret' .gitlab-ci.yml; then
@@ -534,6 +559,100 @@ if [ -n "$HAS_NPM" ]; then
         else
             cant "npm outdated" "$ERR"
         fi
+    fi
+fi
+
+# ---------------------------------------------------------------- python
+if [ -n "$HAS_PY" ]; then
+    hdr "python"
+    if have uv; then
+        UV_PATH=$(command -v uv)
+        case "$UV_PATH" in
+            /opt/homebrew/*|/usr/local/Cellar/*|/home/linuxbrew/*) UV_HOW="Homebrew: brew upgrade uv" ;;
+            "$HOME"/.local/bin/*|"$HOME"/.cargo/bin/*) UV_HOW="Astral's installer: uv self update" ;;
+            *) UV_HOW="installed some other way, at $UV_PATH" ;;
+        esac
+        say "machine uv: $(uv --version | awk '{print $2}'); latest release: $(cached $DAY $DAY uv-latest uv_latest || echo COULD NOT CHECK) ($UV_HOW)"
+    else
+        cant "uv" "uv is not installed"
+    fi
+    UV_GLOBAL="${XDG_CONFIG_HOME:-$HOME/.config}/uv/uv.toml"
+    UV_GLOBAL_EXCL=$(grep -E '^exclude-newer' "$UV_GLOBAL" 2>/dev/null | sed 's/^exclude-newer[ ]*=[ ]*//')
+    say "exclude-newer, global ($UV_GLOBAL): ${UV_GLOBAL_EXCL:-none}"
+    PY_EXCL=$( (awk '/^\[/ {inuv = ($0 == "[tool.uv]")} inuv && /^exclude-newer/' pyproject.toml 2>/dev/null; grep -E '^exclude-newer' uv.toml 2>/dev/null) | head -1 | sed 's/^exclude-newer[ ]*=[ ]*//')
+    say "exclude-newer, in the project (so it applies in Docker and CI too): ${PY_EXCL:-none}"
+    # The window to respect when finding the newest versions: the project's, else the global one.
+    EXCL_DAYS=$(printf '%s' "${PY_EXCL:-$UV_GLOBAL_EXCL}" | sed -nE 's/.*"([0-9]+) days?".*/\1/p')
+    EXCL_DAYS=${EXCL_DAYS:-0}
+    REQ_PY=$(grep -E '^requires-python' pyproject.toml 2>/dev/null | sed -E 's/^requires-python[ ]*=[ ]*//')
+    say ".python-version: $(cat .python-version 2>/dev/null || echo none); requires-python: ${REQ_PY:-none}"
+    say "python versions still in support (cycle, end of life):"
+    cached $DAY $DAY python-eol python_eol | indent
+    for r in $(ls requirements*.txt 2>/dev/null); do
+        say "$r: $(grep -cvE '^[[:space:]]*(#|$|-)' "$r") requirements, $(grep -cE '==' "$r") pinned with =="
+    done
+    if [ -f uv.lock ]; then
+        say "uv.lock committed: $(git ls-files uv.lock | grep -q . && echo yes || echo NO)"
+        say "sources other than PyPI (from uv.lock):"
+        awk '/^\[\[package\]\]/ {name=""} /^name = / {name=$3; gsub(/"/, "", name)} /^source = \{ (git|url) =/ {split($0, a, "\""); print name ": " $4 " " a[2]}' uv.lock | sed 's/=$//' | indent
+        PROJ_NAME=$(grep -E '^name[ ]*=' pyproject.toml | head -1 | sed -E 's/.*=[ ]*"([^"]+)".*/\1/' | tr 'A-Z_.' 'a-z--')
+        # Direct dependencies with their locked versions, from uv export's "# via" notes.
+        if capture uv export --frozen --no-hashes --all-extras --all-groups --format requirements-txt --no-python-downloads; then
+            printf '%s\n' "$OUT" | awk -v proj="$PROJ_NAME" '
+                /^[A-Za-z0-9]/ { split($1, a, "=="); pkg=a[1]; ver=a[2]; next }
+                /^[ ]+#/ { line=$0; sub(/^[ ]+#[ ]+(via[ ]+)?/, "", line); if (line == proj && pkg != "" && ver != "") print pkg "\t" ver }
+            ' | sort -u > "$TMPD/pydirect"
+            say "outdated direct dependencies (locked -> newest in its major; newest overall; both older than exclude-newer's $EXCL_DAYS days):"
+            : > "$TMPD/pyout"; PYPI_FAILED=0
+            while IFS="$(printf '\t')" read -r pkg ver; do
+                prefix=$(major_prefix "$ver")
+                if found=$(cached $DAY $DAY "pypi-$pkg-$prefix-$EXCL_DAYS" pypi_newest "$pkg" "$prefix" "$EXCL_DAYS"); then
+                    inm=${found% *}; newest=${found#* }
+                    [ "$inm" = none ] && inm=$ver
+                    [ "$inm" = "$ver" ] && [ "$newest" = "$ver" ] && continue
+                    major=""; ver_le "$newest" "$inm" || major="  MAJOR available"
+                    say "$pkg $ver -> $inm; newest $newest$major" >> "$TMPD/pyout"
+                else
+                    PYPI_FAILED=$((PYPI_FAILED + 1))
+                fi
+            done < "$TMPD/pydirect"
+            indent < "$TMPD/pyout"
+            [ "$PYPI_FAILED" != 0 ] && cant "PyPI versions" "$PYPI_FAILED direct dependencies got no answer from pypi.org"
+        else
+            cant "direct dependencies" "$ERR"
+        fi
+        capture uv audit --frozen --output-format json --preview-features audit-command,json-output --no-python-downloads
+        if json_ok '.summary'; then
+            say "audit of uv.lock: $(printf '%s' "$OUT" | jq -r '.summary | "\(.audited_packages) packages, \(.vulnerabilities) advisories"')"
+            say "vulnerable packages (advisories and GitHub's severities; the version that fixes them all; newest in its major):"
+            printf '%s' "$OUT" | jq -r '
+                def v: [scan("[0-9]+") | tonumber];
+                .vulnerabilities | group_by(.dependency.name + " " + .dependency.version)[]
+                | (map(.fix_versions | map(select(test("^[0-9]"))) | sort_by(v) | first)) as $mins
+                | [.[0].dependency.name, .[0].dependency.version, (length | tostring),
+                   ($mins | map(select(. != null)) | sort_by(v) | last // "none"),
+                   ($mins | map(select(. == null)) | length | tostring)] | @tsv' > "$TMPD/pyvulns"
+            while IFS="$(printf '\t')" read -r pkg ver count needs nofix; do
+                prefix=$(major_prefix "$ver")
+                inm=$(cached $DAY $DAY "pypi-$pkg-$prefix-$EXCL_DAYS" pypi_newest "$pkg" "$prefix" "$EXCL_DAYS") || inm="? ?"
+                newest=${inm#* }; inm=${inm% *}
+                sev=$(cached $DAY $DAY "pip-severities-$pkg-$ver" pip_severities "$pkg" "$ver") || sev="severities COULD NOT CHECK"
+                if [ "$needs" = none ]; then fix="no fix released"
+                elif [ "$inm" != "?" ] && [ "$inm" != none ] && ver_le "$needs" "$inm"; then fix="fixes need $needs; newest in ${prefix}x is $inm: within the major"
+                elif [ "$newest" != "?" ] && ! ver_le "$needs" "$newest"; then fix="fixes need $needs, but no release on PyPI has them (newest $newest)"
+                else fix="fixes need $needs; newest in ${prefix}x is $inm: NEEDS A MAJOR (newest $newest)"
+                fi
+                [ "$nofix" != 0 ] && [ "$needs" != none ] && fix="$fix; $nofix with no fix released"
+                say "$pkg $ver: $count ($sev); $fix"
+            done < "$TMPD/pyvulns" | indent
+            printf '%s' "$OUT" | jq -r '.vulnerabilities[] | [(((.aliases // []) + [.id]) | map(select(startswith("CVE-"))) | first) // (((.aliases // []) + [.id]) | map(select(startswith("GHSA-"))) | first) // .id, "python \(.dependency.name)"] | @tsv' >> "$VULNS"
+        else
+            cant "uv audit" "$ERR"
+        fi
+    elif [ -f poetry.lock ]; then
+        cant "python dependencies" "poetry.lock: this script doesn't cover Poetry yet"
+    else
+        cant "python dependencies" "no lock file, so nothing pins what gets installed and there is nothing to audit"
     fi
 fi
 
