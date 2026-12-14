@@ -2,7 +2,7 @@
 
 A Claude Code skill that does the routine maintenance on your repositories: toolchain versions, vulnerable and outdated dependencies, GitHub Actions pins, supply-chain settings, Dependabot, and CHANGELOG and tags.
 
-> **Treat with caution.** This is a new project. So far it has only been run on one developer's (fairly varied) projects: Laravel apps on bothy and lando, Go CLIs, and Python projects managed with uv. Read the skill and the script before you let an agent loose with them, as you should with any agent skill you find on GitHub.
+> **Treat with caution.** This is a new project. So far it has only been run on one developer's (fairly varied) projects: Laravel apps on bothy and lando, Go CLIs, Python projects managed with uv, and a couple of macOS apps in Swift. Read the skill and the script before you let an agent loose with them, as you should with any agent skill you find on GitHub.
 
 ## What it does
 
@@ -22,6 +22,7 @@ The skill lives in `.claude/skills/repo-chores/`, with one playbook per ecosyste
 | Composer (Laravel, run through bothy or lando) | `playbooks/composer.md` |
 | npm (frontend builds) | `playbooks/npm.md` |
 | Python (uv) | `playbooks/python.md` |
+| Swift (Xcode projects, including XcodeGen) | `playbooks/swift.md` |
 
 Every project also gets the general checks: GitHub Actions pinned by SHA with a permissions block, Docker and CI images pinned by digest, `.dockerignore` keeping secrets out of images, a Dependabot config with a cooldown for each ecosystem (and whether Dependabot is actually running), and tags against the CHANGELOG.
 
@@ -35,6 +36,7 @@ Every project also gets the general checks: GitHub Actions pinned by SHA with a 
   - Laravel: [bothy](https://github.com/ohnotnow/bothy) or [lando](https://lando.dev/) for running Composer inside the app's container
   - npm 11.10.0 or later (for `min-release-age`)
   - [uv](https://docs.astral.sh/uv/) 0.9.17 or later
+  - Swift: Xcode
 - `docker`, optionally, to check whether pinned image digests are still current
 
 ## Getting started

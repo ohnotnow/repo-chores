@@ -27,8 +27,9 @@ The language-specific steps live in playbooks, one file per ecosystem. The share
 | `composer.json` | `playbooks/composer.md` |
 | `package.json` | `playbooks/npm.md` |
 | `pyproject.toml`, `requirements*.txt`, `setup.py`, `Pipfile` | `playbooks/python.md` |
+| `Package.swift`, `*.xcodeproj`, `*.xcworkspace` | `playbooks/swift.md` |
 
-A project can need more than one. If a project has a manifest with no playbook yet (`Cargo.toml`, `Package.swift`...), say so in the report, apply the user's hardening for that tool from their global CLAUDE.md, and do the general steps only.
+A project can need more than one. If a project has a manifest with no playbook yet (`Cargo.toml`, `Gemfile`...), say so in the report, apply the user's hardening for that tool from their global CLAUDE.md, and do the general steps only.
 
 **Local playbooks.** The user can keep their own in `local/playbooks/` (top of the repo, git-ignored). Read every file there at the start of a run.
 

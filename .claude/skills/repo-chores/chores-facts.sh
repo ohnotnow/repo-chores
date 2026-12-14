@@ -151,6 +151,18 @@ major_prefix() { case "$1" in 0.*) printf '%s.' "$(printf '%s' "$1" | cut -d. -f
 # ver_le A B: is version A at or below version B? (numeric parts only)
 ver_le() { jq -en --arg a "$1" --arg b "$2" 'def v: [scan("[0-9]+") | tonumber]; ($a | v) <= ($b | v)' >/dev/null 2>&1; }
 
+# Swift: SwiftPM resolves versions from a package's git tags, so read those.
+swift_tags() {
+    local out
+    out=$(git ls-remote --tags --refs "https://github.com/$1.git") || return 1
+    out=$(printf '%s\n' "$out" | sed 's|.*refs/tags/||' | grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+$')
+    printf '%s\n' "${out:-none}"
+}
+# newest_tag PREFIX: the newest of the tags on stdin starting with PREFIX ("" for any).
+newest_tag() { jq -Rrs --arg p "$1" 'split("\n") | map(select(test("^v?[0-9]")) | ltrimstr("v")) | map(select(startswith($p))) | sort_by(split(".") | map(tonumber)) | last // "none"'; }
+swift_advisories() { local out; out=$(gh api "/advisories?ecosystem=swift&affects=github.com/$1@$2&per_page=100" --jq '[.[] | "\(.ghsa_id) \(.severity)"] | join(", ")') || return 1; echo "${out:-none}"; }
+latest_release() { gh api "repos/$1/releases/latest" --jq '"\(.tag_name) (\(.published_at[0:10]))"'; }
+
 # fix_sentence NEEDS NOFIX PREFIX INMAJOR NEWEST REGISTRY: where the fix for a
 # package's advisories lies, compared with the newest release in its major.
 fix_sentence() {
@@ -282,6 +294,8 @@ HAS_COMPOSER=""; HAS_NPM=""; HAS_GO=""
 [ -f go.mod ] && HAS_GO=1
 HAS_PY=""
 { [ -f pyproject.toml ] || [ -n "$(ls requirements*.txt setup.py Pipfile 2>/dev/null)" ]; } && HAS_PY=1
+HAS_SWIFT=""
+{ [ -f Package.swift ] || [ -n "$(ls -d ./*.xcodeproj ./*.xcworkspace 2>/dev/null)" ]; } && HAS_SWIFT=1
 DOCKERFILES=$( (project_files 'Dockerfile*'; project_files '*.Dockerfile') | sort -u)
 WORKFLOWS=$(ls .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null)
 
@@ -290,6 +304,7 @@ say "composer.json: $(yn "$HAS_COMPOSER")"
 say "package.json:  $(yn "$HAS_NPM")"
 say "go.mod:        $(yn "$HAS_GO")"
 say "python:        $(yn "$HAS_PY")"
+say "swift:         $(yn "$HAS_SWIFT")"
 DF_LIST=$(printf '%s' "$DOCKERFILES" | tr '\n' ' ')
 WF_LIST=$(printf '%s' "$WORKFLOWS" | tr '\n' ' ')
 say "Dockerfiles:   ${DF_LIST:-none}"
@@ -729,6 +744,72 @@ if [ -n "$HAS_PY" ]; then
         cant "python dependencies" "poetry.lock: this script doesn't cover Poetry yet"
     else
         cant "python dependencies" "no lock file, so nothing pins what gets installed and there is nothing to audit"
+    fi
+fi
+
+# ---------------------------------------------------------------- swift
+if [ -n "$HAS_SWIFT" ]; then
+    hdr "swift"
+    if have xcodebuild; then
+        say "machine: $(xcodebuild -version 2>/dev/null | tr '\n' ' '); $(swift --version 2>/dev/null | grep -oE 'Swift version [0-9.]+' | head -1)"
+    else
+        cant "xcode" "xcodebuild is not installed"
+    fi
+    if [ -f project.yml ]; then
+        say "project.yml (XcodeGen): deployment targets, Swift language version, packages:"
+        grep -nE '^[ ]+(macOS|iOS|tvOS|watchOS|visionOS):|SWIFT_VERSION|MACOSX_DEPLOYMENT_TARGET|^[ ]+(url|path|from|exactVersion|minorVersion|majorVersion|branch|revision):' project.yml | indent
+    fi
+    SWIFT_MANIFESTS=$(project_files Package.swift | grep -vE '(^|/)(build|\.build)/')
+    for m in $SWIFT_MANIFESTS; do
+        say "$m: $(head -1 "$m")"
+    done
+    say "Package.resolved files (the lock files):"
+    find . \( -path ./build -o -path ./.build -o -path ./.git -o -path '*/DerivedData' \) -prune -o -name Package.resolved -print 2>/dev/null | sed 's|^\./||' > "$TMPD/resolved"
+    while read -r r; do
+        if git ls-files --error-unmatch "$r" >/dev/null 2>&1; then say "$r: committed"
+        elif git check-ignore -q "$r"; then say "$r: NOT committed (git-ignored)"
+        else say "$r: NOT committed (untracked)"
+        fi
+    done < "$TMPD/resolved" | indent
+    say "pinned packages (locked version; newest in its major; newest; swift advisories for the locked version):"
+    : > "$TMPD/pins"
+    while read -r r; do
+        jq -r '(.pins // .object.pins // [])[] | [(.location // .repositoryURL), (.state.version // "-"), (.state.branch // "-"), (.state.revision // "-")] | map(if . == "" then "-" else . end) | @tsv' "$r" >> "$TMPD/pins" 2>/dev/null
+    done < "$TMPD/resolved"
+    sort -u "$TMPD/pins" | while IFS="$(printf '\t')" read -r loc ver branch rev; do
+        [ "$ver" = - ] && ver=""; [ "$branch" = - ] && branch=""
+        repo=$(printf '%s' "$loc" | sed -nE 's#^(https://|git@)github\.com[:/]([^/]+/[^/]+)$#\2#p' | sed 's/\.git$//')
+        if [ -z "$repo" ]; then say "$loc ${ver:-$branch}: not on GitHub, so not checked"; continue; fi
+        if [ -z "$ver" ] && [ -n "$branch" ]; then say "$repo: pinned to branch $branch, not a version"; continue; fi
+        if [ -z "$ver" ]; then say "$repo: pinned to revision $(printf '%s' "$rev" | cut -c1-12), not a version"; continue; fi
+        prefix=$(major_prefix "${ver#v}")
+        if tags=$(cached $DAY $DAY "swift-tags-$repo" swift_tags "$repo"); then
+            inm=$(printf '%s\n' "$tags" | newest_tag "$prefix"); newest=$(printf '%s\n' "$tags" | newest_tag "")
+        else
+            inm="COULD NOT CHECK"; newest="COULD NOT CHECK"
+        fi
+        adv=$(cached $DAY $DAY "swift-advisories-$repo-$ver" swift_advisories "$repo" "$ver") || adv="COULD NOT CHECK"
+        major=""; [ "$newest" != "COULD NOT CHECK" ] && ! ver_le "$newest" "$inm" && major="  MAJOR available"
+        say "$repo $ver: newest in ${prefix}x $inm; newest $newest$major; advisories: $adv"
+        [ "$adv" != none ] && [ "$adv" != "COULD NOT CHECK" ] && printf '%s\n' "$adv" | tr ',' '\n' | awk -v r="$repo" '{print $1 "\tswift " r " " $2}' >> "$VULNS"
+    done | indent
+    [ -s "$TMPD/resolved" ] || say "  (no Package.resolved, so nothing is pinned)"
+    say "binary targets (prebuilt downloads; their bundled code is invisible to every advisory database):"
+    for m in $SWIFT_MANIFESTS; do
+        grep -nE 'url:[ ]*"https://github\.com/[^/]+/[^/]+/releases/download/' "$m" | while IFS= read -r line; do
+            url=$(printf '%s' "$line" | sed -E 's/.*url:[ ]*"([^"]+)".*/\1/')
+            repo=$(printf '%s' "$url" | sed -E 's#https://github\.com/([^/]+/[^/]+)/releases/download/.*#\1#')
+            tag=$(printf '%s' "$url" | sed -E 's#.*/releases/download/([^/]+)/.*#\1#')
+            n=${line%%:*}
+            sum=$(sed -n "$n,$((n + 3))p" "$m" | grep -q 'checksum:' && echo "has a checksum" || echo "NO checksum")
+            latest=$(cached $DAY $DAY "latest-release-$repo" latest_release "$repo") || latest="COULD NOT CHECK"
+            say "$m:$n $repo $tag ($sum); latest release $latest"
+        done
+    done | indent
+    if [ -n "$WORKFLOWS" ]; then
+        say "workflow runners and Xcode selection:"
+        # shellcheck disable=SC2086
+        grep -HnE 'runs-on:[ ]*macos|xcode-select|xcode-version|DEVELOPER_DIR|setup-xcode' $WORKFLOWS | indent
     fi
 fi
 
