@@ -22,7 +22,7 @@ None for this playbook: Composer and PHP come from the app's container. If the u
 
 ## Checks
 
-- Composer in the container: `bothy composer --version`. Below 2.11.2 the cooldown setting does nothing. That version comes from the app's base image, not the app, so it is one line in the report, not something to fix here.
+- Composer in the container: `bothy composer --version 2>&1 | rg '^Composer'` (PHP's own version lines come first). Below 2.11.2 the cooldown setting does nothing. That version comes from the app's base image, not the app, so it is one line in the report, not something to fix here.
 - **The cooldown.** `bothy composer config --list | rg cooldown` should show `[policy.cooldown.period]`. If it is missing, make "add the cooldown" a finding. It goes in the project's own `composer.json`, so it also applies in the container and in CI, which never see the user's Mac settings:
 
   ```json
@@ -34,8 +34,10 @@ None for this playbook: Composer and PHP come from the app's container. If the u
   ```
 
   When offering it, explain the escape hatch for an urgent fix that can't wait a day: add `--no-cooldown` to that one require or update run, for example `bothy composer update vendor/package --no-cooldown`. It skips only the cooldown, and advisory and malware blocking still apply. (`--no-blocking` turns all of those off: don't suggest it.)
+
+  The Flux Pro repository (composer.fluxui.dev) publishes no release times, so with the cooldown on, any Composer command that resolves the whole package set fails on `livewire/flux-pro` ("has no published-time"). That is why the outdated check below passes `--cooldown-period=0`, and why routine bumps name their packages.
 - vulnerabilities: `bothy composer audit --format=json`
-- outdated direct packages: `bothy composer outdated --direct --format=json`. `--major-only` lists the ones with a new major version.
+- outdated packages, the ones the app pulls in included: `bothy composer outdated --cooldown-period=0 --format=json`. Add `--direct` for only the app's own requirements, `--major-only` for the ones with a new major version.
 - `composer.lock` is committed: `git ls-files composer.lock`
 - `config.allow-plugins` in `composer.json` lists each plugin by name, set to true or false. A bare `"allow-plugins": true` lets any package run plugin code: raise it.
 
@@ -52,7 +54,12 @@ On top of the main skill's list:
 
 On the chores branch:
 
-1. `bothy composer update`. This stays within the constraints in `composer.json`, so no majors.
+1. Update the packages. These commands change the lock files, so list them and ask "Is it OK if I run these?" before running any of them:
+   - `bothy composer update <package> <package>...`, naming each outdated package. This stays within the constraints in `composer.json`, so no majors. Never a bare `bothy composer update`: under the cooldown it fails on flux-pro.
+   - Only when Flux has an update: `bothy composer update livewire/flux livewire/flux-pro --no-cooldown`.
+   - The frontend: `npm update <package> <package>...`, naming each package `npm outdated` lists.
+
+   If the user says yes but a hook or permission rule blocks a command, don't look for another way to run it: hand the commands over, each starting with `cd <project> &&`, and wait. Then check the lock file diff for what actually moved. A package that didn't move is one line in the report, not a question, when the reason is the cooldown (released less than a day ago) or another package's pin (`bothy composer why-not <package> <version>` says which).
 2. Rebuild the frontend before the tests: `bothy assets` (see the npm playbook). Laravel's tests fail, or pass for the wrong reason, when Vite's build is missing or stale.
 3. `bothy test --compact`. The tests must pass.
 4. `bothy composer audit` again, to confirm it comes back clean.
@@ -64,5 +71,6 @@ A quick look that the app still works, not a full UI test (that's the developer'
 
 - Pages: every GET route without a parameter, from `bothy artisan route:list --method=GET --json`. Skip routes with `{...}` in the URI unless the seeded data makes one easy to fill in.
 - Log in with the seeded admin account (look in `database/seeders/`, usually `TestDataSeeder`). Use whatever data is there: never reseed.
+- Before the first pass, check there is data to log in with: `bothy artisan migrate:status` (it says "Migration table not found" on an empty database), then that the admin exists, e.g. `bothy artisan tinker --execute 'echo App\Models\User::where("username", "<admin username from the seeder>")->exists() ? "yes" : "no";'`. If either is missing (a wiped Docker volume is the usual reason), say so and ask the developer whether they'd like to run `bothy mfs` themselves or skip the browser check this run. Never migrate or seed it yourself.
 - For each page, note the HTTP status, whether it shows a Laravel error page, and any browser console errors.
 - Run it twice: once during the read-only checks, before any change, and again after the bumps. Report only the difference ("same as before", or "these two pages broke"), so a problem that was already there isn't blamed on the bumps.

@@ -26,7 +26,7 @@ The language-specific steps live in playbooks, one file per ecosystem. The share
 | `go.mod` | `playbooks/go.md` |
 | `composer.json` | `playbooks/composer.md` |
 
-A project can need more than one. If a project has a manifest with no playbook yet (`composer.json`, `package.json`, `pyproject.toml`...), say so in the report, apply the user's hardening for that tool from their global CLAUDE.md, and do the general steps only.
+A project can need more than one. If a project has a manifest with no playbook yet (`package.json`, `pyproject.toml`...), say so in the report, apply the user's hardening for that tool from their global CLAUDE.md, and do the general steps only.
 
 **Local playbooks.** The user can keep their own in `local/playbooks/` (top of the repo, git-ignored). Read every file there at the start of a run.
 
@@ -48,6 +48,7 @@ The first line of every project report names the playbooks loaded, local ones ma
 - **Keep messages short:** what happened, what you are asking, one question.
 - **Changes go on a branch, never straight onto main/master.** The user's flow is: `agent-brancher start` a short-lived branch, commit with `agent-commit`, then `agent-brancher finish` to fast-forward it back. Don't skip the branch because the change looks small.
 - **Other git writes belong to the user.** Apart from `agent-brancher` and `agent-commit`: no raw git commit, stash, checkout, switch, reset, tag or push unless the user asks for that specific action. Their setup blocks most git writes anyway, and `git push` is always denied to you: print the push commands for the user instead.
+- **Commands for the user to run start with `cd <project> &&`.** This session runs from the repo-chores folder, so a bare `! bothy ...` typed at the prompt runs in the wrong place.
 
 ## Before the projects: the machine
 
@@ -67,11 +68,11 @@ Every check below is read-only and fine to run from any branch.
 
 **Uncommitted work on the default branch:** describe it (which files, and what the diff looks like - "go.mod/go.sum only, routine bumps to these modules"), carry on with the read-only checks, and make it the first finding to settle: keep it as part of the chores, or leave it alone? If keep, `agent-brancher start` brings it onto the chores branch. If leave it, report only for this project. Never revert it.
 
-**On any other branch:** report only. It usually means work in progress, and `agent-brancher start` refuses there anyway.
+**On any other branch:** ask once: "Is this the branch where the real work happens?" A project still in development, with no release yet, may live on a feature branch while the default branch lags behind. If yes, and the tree is clean, the chores go directly on that branch: no `agent-brancher` (it only works off main/master), commits with `agent-commit` as usual, and the merge is the user's. If no, report only: it is probably work in progress.
 
 ### Making changes
 
-Only once every finding is settled (see "Report"), `agent-brancher start chores-<YYYY-MM-DD>` from the default branch. Never reuse a branch name within a run: a second branch the same day is `chores-<YYYY-MM-DD>-2`. Before every edit, check you are still on that branch with a clean or chores-only tree (`git branch --show-current`, `git status --short`). If not, stop and say so.
+Only once every finding is settled (see "Report"), `agent-brancher start chores-<YYYY-MM-DD>` from the default branch (or work on the user's working branch, if they said so above). Never reuse a branch name within a run: a second branch the same day is `chores-<YYYY-MM-DD>-2`. Before every edit, check you are still on that branch with a clean or chores-only tree (`git branch --show-current`, `git status --short`). If not, stop and say so.
 
 Offer to commit in sensible groups (dependencies, toolchain, Actions, supply-chain settings, CHANGELOG), and only commit once the user says yes, with `agent-commit`, naming each file. When the user is happy, `agent-brancher finish` previews the merge back and prints a token; `finish --yes TOKEN` does it.
 
