@@ -1,7 +1,7 @@
 #!/bin/bash
 # chores-facts.sh: the read-only fact sheet for one repo-chores project.
 #
-# Usage: chores-facts.sh <project-folder>
+# Usage: chores-facts.sh [--fresh] <project-folder>
 #
 # Prints labelled sections of facts (versions, pins, dates, counts) for the
 # agent to judge with the playbooks. It gives no verdicts, and it never
@@ -9,18 +9,32 @@
 # stacks, no git writes apart from `git fetch`. It never opens auth.json or
 # .env files. Scratch files go in a temporary folder that is removed on exit.
 #
+# Lookups that are the same for every project (advisory ids, KEV, EPSS,
+# release and image dates) are cached in $XDG_CACHE_HOME/repo-chores, or
+# ~/Library/Caches/repo-chores on macOS, ~/.cache/repo-chores elsewhere.
+# What an advisory id maps to is kept a week; anything about danger or
+# "latest" is kept half a day to a day; an answer of "none" a day. Only
+# answers that succeeded are cached. --fresh ignores the cache (and refills it).
+#
 # A check that fails prints "COULD NOT CHECK", never "none", and the summary
 # at the end counts them. "none" only ever means the command ran and found
 # nothing.
 #
-# Written for the bash 3.2 that macOS ships: no associative arrays, no
+# Written to run on Linux too, and for the bash 3.2 that macOS ships: no associative arrays, no
 # mapfile, no ${var,,}. Loops that count failures read from files, not
 # pipes, so the counter survives. Needs git, gh, jq, curl; docker, go,
 # govulncheck, npm, bothy and lando are used when present.
 
-PROJECT="$1"
+PROJECT=""; FRESH=""
+for arg in "$@"; do
+    case "$arg" in
+        --fresh) FRESH=1 ;;
+        -*) PROJECT="" ; break ;;
+        *) PROJECT="$arg" ;;
+    esac
+done
 if [ -z "$PROJECT" ] || [ ! -d "$PROJECT" ]; then
-    echo "usage: chores-facts.sh <project-folder>" >&2
+    echo "usage: chores-facts.sh [--fresh] <project-folder>" >&2
     exit 2
 fi
 cd "$PROJECT" || exit 2
@@ -28,8 +42,18 @@ cd "$PROJECT" || exit 2
 TMPD=$(mktemp -d "${TMPDIR:-/tmp}/chores-facts.XXXXXX") || exit 2
 trap 'rm -rf "$TMPD"' EXIT
 
+if [ -n "$XDG_CACHE_HOME" ]; then CACHE_DIR="$XDG_CACHE_HOME/repo-chores"
+elif [ "$(uname)" = Darwin ]; then CACHE_DIR="$HOME/Library/Caches/repo-chores"
+else CACHE_DIR="$HOME/.cache/repo-chores"
+fi
+mkdir -p "$CACHE_DIR" 2>/dev/null || CACHE_DIR=""
+WEEK=10080; DAY=1440; HALF_DAY=720
+
 FAILED=0
 FAILED_LIST=""
+# Every advisory the audits find, one per line: id (CVE or GHSA), tab, label.
+VULNS="$TMPD/vulns"
+: > "$VULNS"
 
 hdr() { printf '\n== %s\n' "$*"; }
 say() { printf '%s\n' "$*"; }
@@ -64,6 +88,48 @@ capture() {
     return $STATUS
 }
 
+# cached MINUTES NONE_MINUTES KEY CMD...: CMD's output, from the cache if the
+# saved answer is young enough (an answer of "none" for NONE_MINUTES). An
+# empty answer or a failed command counts as a failure: it returns 1 and
+# nothing is saved, so a failed lookup never turns into a cached "none".
+cached() {
+    local ttl=$1 none_ttl=$2 f out young
+    f="$CACHE_DIR/$(printf '%s' "$3" | tr -c 'A-Za-z0-9._-' '_')"
+    shift 3
+    if [ -z "$FRESH" ] && [ -n "$CACHE_DIR" ] && [ -s "$f" ]; then
+        if [ "$(head -c 5 "$f")" = none ] && [ "$(wc -l < "$f" | tr -d ' ')" = 1 ]; then ttl=$none_ttl; fi
+        young=$(find "$f" -mmin -"$ttl" 2>/dev/null)
+        if [ -n "$young" ]; then cat "$f"; return 0; fi
+    fi
+    out=$("$@" </dev/null 2>/dev/null) || return 1
+    [ -n "$out" ] || return 1
+    if [ -n "$CACHE_DIR" ]; then printf '%s\n' "$out" > "$f.$$" && mv "$f.$$" "$f"; fi
+    printf '%s\n' "$out"
+}
+
+# The lookups cached() runs. Each prints "none" for a real empty answer.
+ghsa_cve() {
+    local out
+    if out=$(gh api "/advisories/$1" --jq '.cve_id // "none"' 2>"$TMPD/gherr"); then echo "$out"
+    elif grep -q 'HTTP 404' "$TMPD/gherr"; then echo none   # a repository-level advisory: not in the global database
+    else return 1
+    fi
+}
+ghsa_severity() {
+    local out
+    if out=$(gh api "/advisories/$1" --jq '.severity // "unknown"' 2>"$TMPD/gherr"); then echo "$out"
+    elif grep -q 'HTTP 404' "$TMPD/gherr"; then echo none
+    else return 1
+    fi
+}
+cve_advisory() { local out; out=$(gh api "/advisories?cve_id=$1" --jq '.[0] // empty | "\(.ghsa_id) \(.severity)"') || return 1; echo "${out:-none}"; }
+go_aliases() { local out; out=$(curl -sf "https://vuln.go.dev/ID/$1.json") || return 1; printf '%s' "$out" | jq -r '.aliases // [] | if length == 0 then "none" else join(" ") end'; }
+action_advisories() { local out; out=$(gh api "/advisories?ecosystem=actions&affects=$1" --jq '[.[].ghsa_id] | join(" ")') || return 1; echo "${out:-none}"; }
+hub_date() { curl -sf "https://hub.docker.com/v2/repositories/$1/tags/$2" | jq -r '.last_updated // empty'; }
+current_digest() { docker buildx imagetools inspect "$1" | awk '/^Digest:/ {print $2}'; }
+latest_go() { curl -sf 'https://go.dev/dl/?mode=json' | jq -r '.[0].version // empty'; }
+latest_xvuln() { go list -m -f '{{.Version}}' golang.org/x/vuln@latest; }
+
 # Does $OUT parse as JSON and satisfy the jq test?
 json_ok() { printf '%s' "$OUT" | jq -e "$1" >/dev/null 2>&1; }
 
@@ -84,13 +150,13 @@ hub_updated() {
         */*) repo="$name" ;;
         *) repo="library/$name" ;;
     esac
-    when=$(curl -s "https://hub.docker.com/v2/repositories/$repo/tags/$tag" | jq -r '.last_updated // empty' 2>/dev/null)
+    when=$(cached $DAY $DAY "hub-$repo-$tag" hub_date "$repo" "$tag")
     if [ -n "$when" ]; then echo "${when%%T*}"; else echo "date unknown"; fi
 }
 
 NODE_SCHEDULE=""
 node_schedule() {
-    [ -z "$NODE_SCHEDULE" ] && NODE_SCHEDULE=$(curl -s https://raw.githubusercontent.com/nodejs/Release/main/schedule.json)
+    [ -z "$NODE_SCHEDULE" ] && NODE_SCHEDULE=$(cached $DAY $DAY node-schedule curl -sf https://raw.githubusercontent.com/nodejs/Release/main/schedule.json)
     printf '%s' "$NODE_SCHEDULE"
 }
 
@@ -121,7 +187,7 @@ if [ -z "$ORIGIN_HOST" ]; then
 elif git fetch origin -q 2>/dev/null; then
     say "fetched:        just now"
 else
-    say "fetched:        FAILED; last fetch $(stat -f %Sm .git/FETCH_HEAD 2>/dev/null || echo never)"
+    say "fetched:        FAILED; last fetch $(stat -c %y .git/FETCH_HEAD 2>/dev/null || stat -f %Sm .git/FETCH_HEAD 2>/dev/null || echo never)"
 fi
 if [ -n "$DEFAULT_BRANCH" ]; then
     say "behind/ahead of origin/$DEFAULT_BRANCH: $(git rev-list --left-right --count "origin/$DEFAULT_BRANCH...HEAD" 2>/dev/null | tr '\t' '/')"
@@ -220,14 +286,14 @@ if [ -n "$WORKFLOWS" ]; then
         version=$(printf '%s' "$comment" | sed -E 's/^#[ ]*//')
         if printf '%s' "$pin" | grep -qE '^[0-9a-f]{40}$'; then pinned="sha, comment says ${version:-nothing}"; else pinned="NOT PINNED ($pin)"; version="$pin"; fi
         major=$(printf '%s' "$version" | sed -E 's/^(v?[0-9]+)\..*/\1./')
-        if capture gh api "repos/$repo/releases?per_page=100"; then
+        if OUT=$(cached $DAY $DAY "releases-$repo" gh api "repos/$repo/releases?per_page=100"); then
             latest=$(printf '%s' "$OUT" | jq -r '[.[] | select(.draft | not) | select(.prerelease | not)][0] // {} | "\(.tag_name // "no releases") (\(.published_at[0:10] // "?"))"')
             inmajor=$(printf '%s' "$OUT" | jq -r --arg p "$major" '[.[] | select(.draft | not) | select(.prerelease | not) | select(.tag_name | startswith($p))][0] // {} | "\(.tag_name // "?") (\(.published_at[0:10] // "?"))"')
-            advisories=$(gh api "/advisories?ecosystem=actions&affects=$repo" --jq '[.[].ghsa_id] | join(" ")' 2>/dev/null)
-            say "  $action: $pinned; newest in ${major}x: $inmajor; newest: $latest; advisories for any version: ${advisories:-none}"
+            advisories=$(cached $DAY $DAY "action-advisories-$repo" action_advisories "$repo") || advisories="COULD NOT CHECK"
+            say "  $action: $pinned; newest in ${major}x: $inmajor; newest: $latest; advisories for any version: $advisories"
         else
             say "  $action: $pinned"
-            cant "releases of $repo" "$ERR"
+            cant "releases of $repo" "the GitHub lookup failed"
         fi
     done < "$TMPD/uses"
 fi
@@ -275,7 +341,7 @@ if [ -s "$TMPD/images" ]; then
         else
             current=""
             if have docker; then
-                current=$(docker buildx imagetools inspect "${name%% *}:$tag" 2>/dev/null </dev/null | awk '/^Digest:/ {print $2}')
+                current=$(cached $DAY $DAY "digest-${name%% *}-$tag" current_digest "${name%% *}:$tag")
             fi
             if [ -z "$current" ]; then state="couldn't compare"
             elif [ "$current" = "$digest" ]; then state="digest is the tag's current one"
@@ -395,6 +461,7 @@ if [ -n "$HAS_COMPOSER" ]; then
             say "audit of composer.lock (severity, package, count):"
             printf '%s' "$OUT" | jq -r '.advisories[][] | "\(.severity) \(.packageName)"' | sort | uniq -c | indent
             say "abandoned: $(printf '%s' "$OUT" | jq -c '.abandoned')"
+            printf '%s' "$OUT" | jq -r '.advisories[][] | [(.cve // ([.sources[]?.remoteId | select(startswith("GHSA-"))][0]) // ((.link // "") | capture("(?<g>GHSA-[a-z0-9-]+)")? | .g) // empty), "composer \(.packageName) \(.severity)"] | select(.[0] != null) | @tsv' >> "$VULNS" 2>/dev/null
         else
             cant "composer audit" "$ERR"
         fi
@@ -449,6 +516,7 @@ if [ -n "$HAS_NPM" ]; then
     capture npm audit --json
     if json_ok '.metadata.vulnerabilities'; then
         say "audit of package-lock.json: $(printf '%s' "$OUT" | jq -c '.metadata.vulnerabilities')"
+        printf '%s' "$OUT" | jq -r '[.vulnerabilities[] | .via[] | objects | [(.url | split("/") | last), "npm \(.name) \(.severity)"]] | unique[] | @tsv' >> "$VULNS" 2>/dev/null
     else
         cant "npm audit" "$ERR"
     fi
@@ -475,10 +543,10 @@ if [ -n "$HAS_GO" ]; then
     if ! have go; then
         cant "go checks" "go is not installed"
     else
-        LATEST_GO=$(curl -s 'https://go.dev/dl/?mode=json' | jq -r '.[0].version' 2>/dev/null)
+        LATEST_GO=$(cached $DAY $DAY go-latest latest_go)
         say "machine go: $(go version | awk '{print $3}'); latest release: ${LATEST_GO:-?}"
         if have govulncheck; then
-            say "govulncheck x/vuln: $(go version -m "$(command -v govulncheck)" | awk '$1 == "mod" && $2 == "golang.org/x/vuln" {print $3}'); latest: $(go list -m -f '{{.Version}}' golang.org/x/vuln@latest 2>/dev/null)"
+            say "govulncheck x/vuln: $(go version -m "$(command -v govulncheck)" | awk '$1 == "mod" && $2 == "golang.org/x/vuln" {print $3}'); latest: $(cached $DAY $DAY xvuln-latest latest_xvuln || echo COULD NOT CHECK)"
         else
             cant "govulncheck" "govulncheck is not installed"
         fi
@@ -557,18 +625,99 @@ if [ -n "$HAS_GO" ]; then
             say "severity of each GO id (GO id, GHSA, severity):"
             sort -u "$TMPD/goids" > "$TMPD/goids.u"
             while read -r id; do
-                aliases=$(curl -s "https://vuln.go.dev/ID/$id.json" | jq -r '.aliases // [] | join(" ")' 2>/dev/null)
+                aliases=$(cached $WEEK $DAY "go-aliases-$id" go_aliases "$id") || { cant "aliases of $id" "no answer from vuln.go.dev"; continue; }
                 ghsa=$(printf '%s\n' $aliases | grep '^GHSA-' | head -1)
                 cve=$(printf '%s\n' $aliases | grep '^CVE-' | head -1)
                 sev=""
-                [ -n "$ghsa" ] && sev=$(gh api "/advisories/$ghsa" --jq .severity 2>/dev/null)
+                if [ -n "$ghsa" ]; then
+                    sev=$(cached $DAY $DAY "ghsa-severity-$ghsa" ghsa_severity "$ghsa") || sev=""
+                    [ "$sev" = none ] && sev=""
+                fi
                 if [ -z "$sev" ] && [ -n "$cve" ]; then
-                    found=$(gh api "/advisories?cve_id=$cve" --jq '.[0] // empty | "\(.ghsa_id) \(.severity)"' 2>/dev/null)
+                    found=$(cached $DAY $DAY "cve-advisory-$cve" cve_advisory "$cve") || found=""
+                    [ "$found" = none ] && found=""
                     [ -n "$found" ] && ghsa=${found% *} && sev=${found#* }
                 fi
                 say "  $id ${ghsa:-no GHSA} ${sev:-not in the GitHub advisory database}"
+                kevid=${cve:-$ghsa}
+                [ -n "$kevid" ] && printf '%s\tgo %s %s\n' "$kevid" "$id" "${sev:-unknown}" >> "$VULNS"
             done < "$TMPD/goids.u"
         fi
+    fi
+fi
+
+# ---------------------------------------------------------------- exploitation
+# CISA's KEV catalogue lists vulnerabilities known to be exploited in the
+# wild; FIRST's EPSS gives the chance of exploitation in the next 30 days.
+# Both are keyed by CVE, so GHSA ids are resolved to CVEs first.
+if [ -s "$VULNS" ]; then
+    hdr "exploitation (CISA KEV: exploited in the wild; FIRST EPSS: chance of exploitation in 30 days)"
+    sort -u "$VULNS" > "$TMPD/v.u"
+    : > "$TMPD/v.cve"; : > "$TMPD/v.nocve"
+    while IFS="$(printf '\t')" read -r vid label; do
+        case "$vid" in
+            CVE-*) printf '%s\t%s\n' "$vid" "$label" >> "$TMPD/v.cve" ;;
+            GHSA-*)
+                # Repository-level advisories aren't in the global database (404): no CVE to find.
+                c=$(cached $WEEK $DAY "ghsa-cve-$vid" ghsa_cve "$vid") || c=""
+                case "$c" in CVE-*) ;; *) c="" ;; esac
+                if [ -n "$c" ]; then printf '%s\t%s (%s)\n' "$c" "$label" "$vid" >> "$TMPD/v.cve"
+                else printf '%s %s\n' "$vid" "$label" >> "$TMPD/v.nocve"; fi ;;
+            *) printf '%s %s\n' "$vid" "$label" >> "$TMPD/v.nocve" ;;
+        esac
+    done < "$TMPD/v.u"
+    # The KEV catalogue is one 2 MB file: cache the file itself, for half a day.
+    KEV="${CACHE_DIR:-$TMPD}/kev.json"
+    if [ -n "$FRESH" ] || [ -z "$(find "$KEV" -mmin -$HALF_DAY 2>/dev/null)" ]; then
+        if curl -sf https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json -o "$TMPD/kev.json" && jq -e .vulnerabilities "$TMPD/kev.json" >/dev/null 2>&1; then
+            mv "$TMPD/kev.json" "$KEV"
+        else
+            cant "CISA KEV catalogue" "couldn't download it"
+            KEV="$TMPD/kev-empty.json"
+            echo '{"vulnerabilities":[]}' > "$KEV"
+        fi
+    fi
+    # EPSS scores are cached per CVE for half a day; the rest are asked for
+    # together, up to 100 CVEs a call.
+    cut -f1 "$TMPD/v.cve" | sort -u > "$TMPD/cves"
+    : > "$TMPD/epss"; : > "$TMPD/cves.miss"
+    while read -r cve; do
+        f="$CACHE_DIR/epss-$cve"
+        if [ -z "$FRESH" ] && [ -n "$CACHE_DIR" ] && [ -n "$(find "$f" -mmin -$HALF_DAY 2>/dev/null)" ]; then
+            cat "$f" >> "$TMPD/epss"
+        else
+            echo "$cve" >> "$TMPD/cves.miss"
+        fi
+    done < "$TMPD/cves"
+    split -l 100 "$TMPD/cves.miss" "$TMPD/cvechunk."
+    for chunk in "$TMPD"/cvechunk.*; do
+        [ -s "$chunk" ] || continue
+        if curl -sf "https://api.first.org/data/v1/epss?cve=$(paste -sd, "$chunk")" -o "$TMPD/epss.json" && jq -e '.status == "OK"' "$TMPD/epss.json" >/dev/null 2>&1; then
+            jq -r '.data[] | "\(.cve)\t\(.epss)\t\(.percentile)"' "$TMPD/epss.json" > "$TMPD/epss.new"
+            cat "$TMPD/epss.new" >> "$TMPD/epss"
+            if [ -n "$CACHE_DIR" ]; then
+                while IFS= read -r line; do printf '%s\n' "$line" > "$CACHE_DIR/epss-${line%%	*}"; done < "$TMPD/epss.new"
+            fi
+        else
+            cant "EPSS scores" "no usable answer from api.first.org for $(wc -l < "$chunk" | tr -d ' ') CVEs"
+        fi
+    done
+    # One line per CVE: epss, cve, kev note, labels; known-exploited first, then by EPSS.
+    while read -r cve; do
+        epss=$(awk -F'\t' -v c="$cve" '$1 == c {printf "%.3f", $2}' "$TMPD/epss")
+        kev=$(jq -r --arg c "$cve" '.vulnerabilities[] | select(.cveID == $c) | "KNOWN EXPLOITED (added \(.dateAdded), ransomware: \(.knownRansomwareCampaignUse))"' "$KEV")
+        labels=$(awk -F'\t' -v c="$cve" '$1 == c {print $2}' "$TMPD/v.cve" | paste -sd ';' - | sed 's/;/; /g')
+        printf '%s\t%s\t%s\t%s\n' "$([ -n "$kev" ] && echo 1 || echo 0)" "${epss:-0.000}" "$cve" "${kev:+$kev; }EPSS ${epss:-not scored}: $labels"
+    done < "$TMPD/cves" | sort -t "$(printf '\t')" -k1,1r -k2,2gr > "$TMPD/ranked"
+    KEV_HITS=$(awk -F'\t' '$1 == 1' "$TMPD/ranked" | wc -l | tr -d ' ')
+    say "CVEs: $(wc -l < "$TMPD/cves" | tr -d ' '); in the KEV catalogue: $KEV_HITS"
+    say "known exploited, then the 10 highest EPSS:"
+    awk -F'\t' '$1 == 1 || n++ < 10 {print $3 "  " $4}' "$TMPD/ranked" | indent
+    REST=$(awk -F'\t' '$1 == 0' "$TMPD/ranked" | tail -n +11 | wc -l | tr -d ' ')
+    [ "$REST" != 0 ] && say "  ...and $REST more, each with EPSS at or below $(awk -F'\t' '$1 == 0' "$TMPD/ranked" | sed -n 11p | cut -f2)"
+    if [ -s "$TMPD/v.nocve" ]; then
+        say "no CVE, so no KEV or EPSS lookup:"
+        indent < "$TMPD/v.nocve"
     fi
 fi
 
@@ -591,6 +740,10 @@ fi
 
 # ---------------------------------------------------------------- summary
 hdr "summary"
+if [ -z "$CACHE_DIR" ]; then say "lookup cache: none (couldn't create the folder)"
+elif [ -n "$FRESH" ]; then say "lookup cache: $CACHE_DIR (ignored this run: --fresh)"
+else say "lookup cache: $CACHE_DIR (--fresh ignores it)"
+fi
 if [ "$FAILED" = 0 ]; then
     say "every check ran"
 else
