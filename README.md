@@ -24,6 +24,7 @@ The skill lives in `.claude/skills/repo-chores/`, with one playbook per ecosyste
 | Python (uv) | `playbooks/python.md` |
 | Swift (Xcode projects, including XcodeGen) | `playbooks/swift.md` |
 | Rust | `playbooks/rust.md` |
+| Laravel for Rust (run through bothy) | `playbooks/laravel-rust.md`, with the Rust and npm ones |
 
 Every project also gets the general checks: GitHub Actions pinned by SHA with a permissions block, Docker and CI images pinned by digest, `.dockerignore` keeping secrets out of images, a Dependabot config with a cooldown for each ecosystem (and whether Dependabot is actually running), and tags against the CHANGELOG.
 

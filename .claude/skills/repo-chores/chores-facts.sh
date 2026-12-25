@@ -503,6 +503,17 @@ if [ -n "$WORKFLOWS" ]; then
         repo=$(printf '%s' "$action" | cut -d/ -f1-2)
         version=$(printf '%s' "$comment" | sed -E 's/^#[ ]*//')
         if printf '%s' "$pin" | grep -qE '^[0-9a-f]{40}$'; then pinned="sha, comment says ${version:-nothing}"; else pinned="NOT PINNED ($pin)"; version="$pin"; fi
+        # Some actions are released by branch, not tag (dtolnay/rust-toolchain@stable):
+        # compare the pin with where that branch is now.
+        if [ -n "$version" ] && ! printf '%s' "$version" | grep -qE '^v?[0-9]'; then
+            head=$(cached $DAY $DAY "branch-$repo-$version" gh api "repos/$repo/commits/$version" --jq '"\(.sha) \(.commit.committer.date[0:10])"') || head=""
+            if [ -z "$head" ]; then branch_state="where $version is now COULD NOT CHECK"
+            elif [ "${head%% *}" = "$pin" ]; then branch_state="follows the branch $version, and is at its newest commit (${head#* })"
+            else branch_state="follows the branch $version, whose newest commit is ${head%% *} (${head#* })"
+            fi
+            say "  $action: $pinned; $branch_state"
+            continue
+        fi
         major=$(printf '%s' "$version" | sed -E 's/^(v?[0-9]+)\..*/\1./')
         if OUT=$(cached $DAY $DAY "releases-$repo" gh api "repos/$repo/releases?per_page=100"); then
             latest=$(printf '%s' "$OUT" | jq -r '[.[] | select(.draft | not) | select(.prerelease | not)][0] // {} | "\(.tag_name // "no releases") (\(.published_at[0:10] // "?"))"')
