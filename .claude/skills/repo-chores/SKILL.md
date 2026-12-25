@@ -43,11 +43,12 @@ The first line of every project report names the playbooks loaded, local ones ma
 ## Principles
 
 - **Bump everything.** Every dependency with a newer version gets bumped, whether or not the vulnerable code is reachable.
-- **Urgency decides when to release, not whether to bump.** A high or critical vulnerability that the code actually reaches means "tag a patch release today". Everything else goes out with the next release.
+- **Urgency decides when to release, not whether to bump.** A high or critical vulnerability that the code actually reaches means "tag a patch release today". Everything else can wait for the end of the project's chores.
+- **Leave nothing under "Unreleased".** In a project that releases by tag, a chores run that earns a CHANGELOG entry ends in a patch tag that day. Entries left for "the next release" turn into mystery changes a month later, and a workflow change is only proven when a release runs. Section 7 says what earns an entry.
 - **Settle every finding before changing anything.** After the read-only checks, the user sees every finding in one short list and decides each one: do it now, file it in the project's tracker, or leave it. Only then does a branch get started. Findings go to the user directly, never into another session or a tracker of your own.
 - **Routine work in one quiet batch, decisions one at a time.** Patch and minor bumps that pass the playbook's checks (tests, build, vulnerability scan) are reported as a single line. Anything in "Raise, don't bump" below is a separate conversation, with the homework done first.
 - **Never report a bump you haven't verified locally.**
-- **Prove every change before it merges.** Anything only a release run can prove (workflow and Actions changes) goes in the same release as the rest, never after it. Never change how a project's CI or release works to make up for your own ordering mistakes.
+- **Prove every change before it merges.** Anything only a release run can prove (workflow and Actions changes) goes in the same release as the rest, never after it. When several projects get the same workflow change, ask the user to release one first and check it passes. Never change how a project's CI or release works to make up for your own ordering mistakes.
 - **Nothing new at the end.** The closing message only contains things the user has already seen and settled. Mentioning something in passing inside a long reply does not count as raising it. If you find something new while working, stop and raise it on its own, as a question, before going on.
 - **Keep messages short:** what happened, what you are asking, one question.
 - **Changes go on a branch, never straight onto main/master.** The user's flow is: `agent-brancher start` a short-lived branch, commit with `agent-commit`, then `agent-brancher finish` to fast-forward it back. Don't skip the branch because the change looks small.
@@ -129,6 +130,8 @@ Dockerfiles, and CI images, should pin their base image by digest. Get the diges
 
 A Dockerfile that copies the whole project folder (`COPY . ...`) needs a `.dockerignore` that keeps secrets out of the image: `.env`, plus whatever the playbooks name. CI usually builds from a clean checkout, where those files don't exist, but a build from the developer's own folder would bake them in. Compare it with `.gitignore`: a local-only file that looks like it holds secrets (`.env.production`, `.env.backup`, a key file) and isn't in `.dockerignore` is a finding. Not every `.env*` file, though: tracked ones such as a CI test config may be needed in the image.
 
+A digest that matches its tag only means the tag hasn't moved: the version can still be far behind. The fact sheet lists newer versions after NEWER, the newest in the same minor and major first, for images on Docker Hub. For one the project ships or runs, read the release notes for security fixes. Database images follow production, so a newer one there is only worth a mention.
+
 Stack and compose files that CI deploys (a QA or production stack) get the same digest check for each `image:`. Local development compose files (`compose.dev.yml` and the like) belong to the developer's tooling: leave them.
 
 The playbooks cover the build steps inside the Dockerfile.
@@ -137,6 +140,8 @@ The playbooks cover the build steps inside the Dockerfile.
 
 - alerts switched on? `gh api -i 'repos/{owner}/{repo}/vulnerability-alerts' | head -1`: 204 means on, 404 off. If off, the alerts call below fails with a 403. Make switching them on a finding, and recommend it unless a project note says otherwise. Once the user agrees: `gh api -X PUT 'repos/{owner}/{repo}/vulnerability-alerts'`.
 - config: `.github/dependabot.yml` should have an entry, with a `cooldown`, for every ecosystem the project uses: each manifest a playbook was loaded for (`composer`, `npm`, `gomod`...), `github-actions` if there are workflows, and `docker` for every folder with a Dockerfile. A missing entry or cooldown is a finding.
+- pull requests switched off? The fact sheet says so. That is the owner's choice, made to keep unwanted PRs away: never a finding, and never suggest switching them back on. Dependabot still runs, and the fact sheet lists its branches instead. Do check that the README and contributing notes don't still invite pull requests.
+- at its limit? Dependabot stops opening version PRs for an ecosystem once five are open (or `open-pull-requests-limit`). The fact sheet says AT THE LIMIT. An old, full list means it has gone quiet, so don't read "no new PRs" as "nothing new".
 - is it actually running? An empty PR list can mean Dependabot is failing quietly. List every PR it has ever opened, by ecosystem: `gh pr list --author 'app/dependabot' --state all --limit 200 --json headRefName --jq '.[].headRefName' | cut -d/ -f2 | sort | uniq -c`. An ecosystem in `dependabot.yml` that has outdated packages (or open alerts) but no PR ever is a finding: ask the user to look at the repo's Insights → Dependency graph → Dependabot → "Recent update jobs" for the error (there's no `gh` command for it).
 - open PRs: `gh pr list --author 'app/dependabot' --state open`
 - open alerts: `gh api 'repos/{owner}/{repo}/dependabot/alerts?state=open' --jq '.[] | {number, package: .dependency.package.name, severity: .security_advisory.severity, summary: .security_advisory.summary}'`
@@ -147,7 +152,8 @@ Treat these as a to-do list to cross-check against your own findings. Never merg
 
 - tags, newest first: `git tag --sort=-v:refname` (plain `git tag` sorts as strings, so v0.9.0 comes after v0.34.0)
 - if there is a CHANGELOG.md, check it has an entry for every tag since the last documented one, not just the newest. Use the changelog skill to draft entries.
-- suggest the next semver tag. Dependency, toolchain and Actions bumps are a patch.
+- what earns an entry: a change to what ships, or to how it is built or published (dependencies, toolchain, release workflow). A `dependabot.yml`, a GitHub setting or a README tweak on its own doesn't: that is just a push, with no tag.
+- suggest the next semver tag. Dependency, toolchain and Actions bumps are a patch. Turn "Unreleased" into that version, and update the compare links at the bottom of the file if it has them.
 - no tags at all: one line in the report ("no releases yet"). Don't suggest a first tag or push for a release process, and leave the tag lines out of the closing commands.
 - the CHANGELOG entry is committed on the chores branch, before `agent-brancher finish`.
 

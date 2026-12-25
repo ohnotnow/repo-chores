@@ -135,6 +135,47 @@ hub_date() { curl -sf "https://hub.docker.com/v2/repositories/$1/tags/$2" | jq -
 current_digest() { docker buildx imagetools inspect "$1" | awk '/^Digest:/ {print $2}'; }
 latest_go() { curl -sf 'https://go.dev/dl/?mode=json' | jq -r '.[0].version // empty'; }
 latest_xvuln() { go list -m -f '{{.Version}}' golang.org/x/vuln@latest; }
+# go_major_at PROXY PATH: the newest version of module PATH, as "path version
+# (date)". The path is the one the module's own go.mod declares, which is the
+# one to import: a project that has moved (charm.land/...) still answers at its
+# old address. Only the first proxy is asked, so a path that doesn't exist
+# fails fast instead of falling back to cloning the repository.
+go_major_at() {
+    local out declared
+    if out=$(GOPROXY="$1" go list -m -f '{{.Version}} ({{.Time.Format "2006-01-02"}})|{{.GoMod}}' "$2@latest" 2>"$TMPD/gomajor"); then
+        declared=$(awk '$1 == "module" {gsub(/"/, "", $2); print $2; exit}' "${out#*|}" 2>/dev/null)
+        echo "${declared:-$2} ${out%%|*}"
+    elif grep -qE 'no matching versions|404 Not Found|410 Gone|not found' "$TMPD/gomajor"; then echo none
+    else return 1
+    fi
+}
+# The packages a Go advisory affects, or "none" when it covers whole modules.
+go_vuln_pkgs() { local out; out=$(curl -sf "https://vuln.go.dev/ID/$1.json") || return 1; printf '%s' "$out" | jq -r '[.affected[].ecosystem_specific.imports[]?.path] | unique | if length == 0 then "none" else join(" ") end'; }
+# Every tag of a Docker Hub image.
+hub_tags() {
+    local token
+    token=$(curl -sf "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$1:pull" | jq -er .token) || return 1
+    curl -sf -H "Authorization: Bearer $token" "https://registry-1.docker.io/v2/$1/tags/list" | jq -r '.tags[]'
+}
+# newer_tags TAG: from the tags on stdin, those above TAG with the same shape
+# (v prefix, number of parts, suffix such as -alpine): the newest in the same
+# minor, in the same major, and of all. "none" if there are none, "?" if TAG
+# isn't a version.
+newer_tags() {
+    jq -Rrs --arg t "$1" '
+        def parts: capture("^(?<p>v?)(?<n>[0-9]+([.][0-9]+)*)(?<s>([^0-9.].*)?)$");
+        def nums: .n | split(".") | map(tonumber);
+        ([$t | parts] | first) as $c
+        | if $c == null then "?" else
+            ($c | nums) as $cur
+            | [split("\n")[] | . as $tag | parts | select(.p == $c.p and .s == $c.s) | {tag: $tag, v: nums}
+               | select((.v | length) == ($cur | length) and .v > $cur and .v[0] < $cur[0] + 1000)] | sort_by(.v)
+            | [(select(($cur | length) > 2) | map(select(.v[0:2] == $cur[0:2])) | last),
+               (select(($cur | length) > 1) | map(select(.v[0] == $cur[0])) | last),
+               last]
+            | map(select(. != null) | .tag) | unique | if length == 0 then "none" else join(" ") end
+          end'
+}
 
 # PyPI: the newest final, non-yanked release starting with PREFIX, and the
 # newest of all, each uploaded at least DAYS days ago (uv's exclude-newer).
@@ -274,14 +315,22 @@ project_files() {
     find . \( -path ./vendor -o -path ./node_modules -o -path ./.git \) -prune -o -type f -name "$1" -print 2>/dev/null | sed 's|^\./||' | sort
 }
 
+# hub_repo NAME: the image's Docker Hub repository, or nothing if it lives on
+# another registry (a first part with a dot or a port, such as ghcr.io/).
+hub_repo() {
+    case "$1" in
+        */*/*) ;;
+        *.*/*|*:*/*|localhost/*) ;;
+        */*) echo "$1" ;;
+        *) echo "library/$1" ;;
+    esac
+}
+
 # Docker Hub "last updated" date for name:tag, or "date unknown".
 hub_updated() {
-    local name="$1" tag="$2" repo when
-    case "$name" in
-        */*/*) echo "not on Docker Hub"; return ;;
-        */*) repo="$name" ;;
-        *) repo="library/$name" ;;
-    esac
+    local tag="$2" repo when
+    repo=$(hub_repo "$1")
+    [ -z "$repo" ] && { echo "unknown, not on Docker Hub"; return; }
     when=$(cached $DAY $DAY "hub-$repo-$tag" hub_date "$repo" "$tag")
     if [ -n "$when" ]; then echo "${when%%T*}"; else echo "date unknown"; fi
 }
@@ -392,6 +441,17 @@ else
     say "dependabot.yml: none"
 fi
 if [ -n "$ON_GITHUB" ]; then
+PRS_ON=$(gh api 'repos/{owner}/{repo}' --jq '.has_pull_requests' 2>/dev/null)
+if [ "$PRS_ON" = false ]; then
+    say "pull requests: SWITCHED OFF in the repo's settings (the owner's choice). Dependabot still runs, but its PRs are hidden."
+    say "Dependabot branches on GitHub (what it has proposed; older ones may be out of date):"
+    if capture git ls-remote --heads origin 'refs/heads/dependabot/*'; then
+        printf '%s\n' "$OUT" | sed 's|.*refs/heads/dependabot/||' | grep -v '^$' | indent
+    else
+        cant "Dependabot branches" "$ERR"
+    fi
+else
+[ -z "$PRS_ON" ] && cant "pull requests setting" "no answer from gh api"
 say "PRs ever opened, by ecosystem (count, ecosystem, newest):"
 if capture gh pr list --author 'app/dependabot' --state all --limit 300 --json headRefName,createdAt; then
     printf '%s' "$OUT" | jq -r 'map({eco: (.headRefName | split("/")[1]), at: .createdAt[0:10]}) | group_by(.eco)[] | "\(length) \(.[0].eco) newest \(map(.at) | max)"' | indent
@@ -399,10 +459,20 @@ else
     cant "dependabot PR history" "$ERR"
 fi
 say "open PRs:"
-if capture gh pr list --author 'app/dependabot' --state open; then
-    printf '%s' "$OUT" | indent
+if capture gh pr list --author 'app/dependabot' --state open --limit 300 --json number,title,headRefName,createdAt; then
+    printf '%s' "$OUT" | jq -r '.[] | "#\(.number) \(.title) (\(.createdAt[0:10]))"' | indent
+    # Dependabot stops opening version PRs once an ecosystem has this many open.
+    PR_LIMITS=$(grep -E '^[ ]+open-pull-requests-limit:' .github/dependabot.yml 2>/dev/null | sed 's/.*limit:[ ]*//' | tr '\n' ' ')
+    if [ -n "$PR_LIMITS" ]; then say "open-pull-requests-limit set in dependabot.yml: $PR_LIMITS"; fi
+    printf '%s' "$OUT" | jq -r 'group_by(.headRefName | split("/")[1])[] | "\(length) \(.[0].headRefName | split("/")[1])"' > "$TMPD/openprs"
+    while read -r n eco; do
+        if [ -z "$PR_LIMITS" ] && [ "$n" -ge 5 ]; then
+            say "AT THE LIMIT: $n $eco PRs are open and Dependabot's default limit is 5, so it won't open more until some close"
+        fi
+    done < "$TMPD/openprs"
 else
     cant "open dependabot PRs" "$ERR"
+fi
 fi
 say "open alerts (ecosystem, severity, count):"
 if [ "$ALERTS_STATUS" = 204 ]; then
@@ -469,7 +539,7 @@ for f in $YAML_FILES; do
     done >> "$TMPD/images"
 done
 if [ -s "$TMPD/images" ]; then
-    hdr "images (where, image, pin, Docker Hub date, digest still current?)"
+    hdr "images (where, image, pin, Docker Hub date, digest still current?, newer versions)"
     NODE_IMAGE=""
     while IFS="$(printf '\t')" read -r where ref; do
         case "$ref" in *'$'*) say "  $where  $ref  (named by a variable)"; continue ;; esac
@@ -484,8 +554,29 @@ if [ -s "$TMPD/images" ]; then
         fi
         [ -z "$tag" ] && tag=latest && name="$name (no tag, so latest)"
         when=$(hub_updated "${name%% *}" "$tag")
+        # A pin can match its tag perfectly and still be versions behind.
+        newer=""
+        if printf '%s' "$tag" | grep -qE '^v?[0-9]'; then
+            repo=$(hub_repo "${name%% *}")
+            if [ -z "$repo" ]; then
+                newer="; newer versions NOT CHECKED: not on Docker Hub"
+            elif tags=$(cached $DAY $DAY "hub-tags-$repo" hub_tags "$repo"); then
+                found=$(printf '%s\n' "$tags" | newer_tags "$tag")
+                case "$found" in
+                    none) newer="; no newer version" ;;
+                    '?'|'') newer="; newer versions NOT CHECKED: the tag isn't a plain version" ;;
+                    *)
+                        newer="; NEWER:"
+                        for t in $found; do newer="$newer $t ($(hub_updated "${name%% *}" "$t"))"; done ;;
+                esac
+            else
+                newer="; newer versions COULD NOT CHECK"
+                FAILED=$((FAILED + 1)); FAILED_LIST="${FAILED_LIST}  - newer versions of $repo: no tag list from Docker Hub
+"
+            fi
+        fi
         if [ -z "$digest" ]; then
-            say "  $where  ${name}:$tag  (no digest; tag updated $when)"
+            say "  $where  ${name}:$tag  (no digest; tag updated $when$newer)"
         else
             current=""
             if have docker; then
@@ -495,7 +586,7 @@ if [ -s "$TMPD/images" ]; then
             elif [ "$current" = "$digest" ]; then state="digest is the tag's current one"
             else state="digest is OLD: the tag now points at $current"
             fi
-            say "  $where  ${name}:$tag  (digest; tag updated $when; $state)"
+            say "  $where  ${name}:$tag  (digest; tag updated $when; $state$newer)"
         fi
     done < "$TMPD/images"
     if [ -n "$NODE_IMAGE" ]; then
@@ -1024,6 +1115,34 @@ if [ -n "$HAS_GO" ]; then
         fi
         say "outdated direct modules:"
         go list -u -m -f '{{if and .Update (not .Indirect)}}{{.Path}} {{.Version}} -> {{.Update.Version}}{{end}}' all 2>/dev/null | grep -v '^$' | indent
+        # go list -u never crosses a major version: a new major is a new module
+        # path, either the same one with /vN or somewhere else entirely.
+        say "newer majors at a new module path (go list -u can't see these):"
+        GO_PROXY=$(go env GOPROXY | sed 's/[,|].*//')
+        : > "$TMPD/gomajors"
+        case "$GO_PROXY" in
+            http*)
+                go list -m -f '{{if not (or .Indirect .Main)}}{{.Path}} {{.Version}}{{end}}' all 2>/dev/null | grep -v '^$' > "$TMPD/godirect"
+                while read -r path version; do
+                    case "$path" in golang.org/x/*|gopkg.in/*) continue ;; esac
+                    case "$version" in *+incompatible) continue ;; esac
+                    n=$(printf '%s' "$path" | sed -nE 's#.*/v([0-9]+)$#\1#p')
+                    base=$path; [ -n "$n" ] && base=${path%/v*}
+                    n=${n:-1}; best=""
+                    while :; do
+                        n=$((n + 1))
+                        found=$(cached $DAY $DAY "go-newest-$base/v$n" go_major_at "$GO_PROXY" "$base/v$n") || { cant "newer majors of $path" "no usable answer for $base/v$n"; break; }
+                        [ "$found" = none ] && break
+                        case "$found" in *" v"*-*" ("*) found="$found, a pre-release" ;; esac
+                        best=$found
+                    done
+                    [ -n "$best" ] && printf '%s %s -> %s\n' "$path" "$version" "$best" >> "$TMPD/gomajors"
+                done < "$TMPD/godirect"
+                indent < "$TMPD/gomajors" ;;
+            *) say "  NOT CHECKED: GOPROXY is $GO_PROXY, so there is no proxy to ask" ;;
+        esac
+        say "direct modules their authors call deprecated:"
+        go list -m -u -f '{{if and .Deprecated (not .Indirect)}}{{.Path}} {{.Version}}: {{.Deprecated}}{{end}}' all 2>/dev/null | grep -v '^$' | indent
         say "retracted versions in use:"
         go list -m -u -retracted all 2>/dev/null | grep '(retracted)' | indent
         if capture go vet ./...; then say "go vet: clean"; else say "go vet:"; printf '%s\n' "$OUT" "$(cat "$TMPD/err")" | grep -v '^$' | head -20 | indent; fi
@@ -1054,9 +1173,32 @@ if [ -n "$HAS_GO" ]; then
                     say "latest release $REL_TAG ($ASSET) was built with: $(go version -m "$BIN" 2>/dev/null | head -1 | awk '{print $2}')"
                     capture govulncheck -mode binary "$BIN"
                     if printf '%s' "$OUT" | grep -qE 'Symbol Results|No vulnerabilities found|affected by'; then
-                        say "govulncheck of that binary:"
-                        printf '%s\n' "$OUT" | grep -E '^Vulnerability #|^Your code|No vulnerabilities found|Fixed in|Found in' | indent
-                        printf '%s\n' "$OUT" | grep -oE 'GO-[0-9]{4}-[0-9]+' >> "$TMPD/goids"
+                        printf '%s\n' "$OUT" | grep -oE 'GO-[0-9]{4}-[0-9]+' | sort -u > "$TMPD/binids"
+                        STRIPPED=""
+                        go version -m "$BIN" 2>/dev/null | grep -qE -- '-ldflags=.*(^|[" =])-s([" ]|$)' && STRIPPED=1
+                        BIN_OS=$(go version -m "$BIN" 2>/dev/null | sed -nE 's/^[[:space:]]*build[[:space:]]+GOOS=//p')
+                        BIN_ARCH=$(go version -m "$BIN" 2>/dev/null | sed -nE 's/^[[:space:]]*build[[:space:]]+GOARCH=//p')
+                        if [ -n "$STRIPPED" ] && [ -s "$TMPD/binids" ] && GOOS="$BIN_OS" GOARCH="$BIN_ARCH" go list -deps ./... > "$TMPD/godeps" 2>/dev/null; then
+                            # Without symbols govulncheck lists everything wrong with that Go
+                            # version, so keep only what is in packages the code includes.
+                            : > "$TMPD/binkeep"
+                            while read -r id; do
+                                pkgs=$(cached $WEEK $DAY "go-vuln-pkgs-$id" go_vuln_pkgs "$id") || pkgs=none
+                                if [ "$pkgs" = none ] || printf '%s\n' $pkgs | grep -qxFf "$TMPD/godeps"; then echo "$id" >> "$TMPD/binkeep"; fi
+                            done < "$TMPD/binids"
+                            say "govulncheck of that binary: UNRELIABLE COUNT. It was built with -s, which removes the names govulncheck matches on, so it lists every advisory for that Go version ($(wc -l < "$TMPD/binids" | tr -d ' '))."
+                            say "of those, in packages the current source includes (included is not the same as called): $(wc -l < "$TMPD/binkeep" | tr -d ' ')"
+                            while read -r id; do
+                                pkgs=$(cached $WEEK $DAY "go-vuln-pkgs-$id" go_vuln_pkgs "$id") || pkgs=""
+                                printf '%s in %s\n' "$id" "$(printf '%s\n' $pkgs | grep -xFf "$TMPD/godeps" | tr '\n' ' ')"
+                            done < "$TMPD/binkeep" | indent
+                            cat "$TMPD/binkeep" >> "$TMPD/goids"
+                        else
+                            say "govulncheck of that binary:"
+                            [ -n "$STRIPPED" ] && [ -s "$TMPD/binids" ] && say "  UNRELIABLE COUNT: built with -s, so this lists every advisory for that Go version, used or not"
+                            printf '%s\n' "$OUT" | grep -E '^Vulnerability #|^Your code|No vulnerabilities found|Fixed in|Found in' | indent
+                            cat "$TMPD/binids" >> "$TMPD/goids"
+                        fi
                     else
                         cant "govulncheck of the release binary" "$ERR"
                     fi

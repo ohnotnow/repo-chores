@@ -17,7 +17,7 @@ Compare each of the project's Go versions with the latest release (from the mach
 - workflows: `go-version` / `go-version-file` in `.github/workflows/*.yml`
 - Dockerfiles: `FROM golang:...`
 
-Release workflows should build with `go-version: stable` (see the golang skill, "Which Go builds the release"). A workflow with `go-version-file: go.mod` builds with go.mod's `toolchain` line, or else its `go` line, however current the Mac is, so `govulncheck ./...` on the Mac can come back clean while the shipped binaries carry stdlib vulnerabilities. The fact sheet scans the latest release's binary (`govulncheck -mode binary`) for this reason: binary mode gives symbols but no call stack, so for reachability, find where the app calls those symbols. Raising the go.mod `go` directive is a decision, not routine: it forces anyone importing the module onto that version.
+Release workflows should build with `go-version: stable` (see the golang skill, "Which Go builds the release"). A workflow with `go-version-file: go.mod` builds with go.mod's `toolchain` line, or else its `go` line, however current the Mac is, so `govulncheck ./...` on the Mac can come back clean while the shipped binaries carry stdlib vulnerabilities. The fact sheet scans the latest release's binary (`govulncheck -mode binary`) for this reason: binary mode gives symbols but no call stack, so for reachability, find where the app calls those symbols. A binary built with `-ldflags="-s -w"` has no symbols either, so govulncheck lists every advisory for that Go version, used or not. The fact sheet marks that count UNRELIABLE and lists only the advisories in packages the code includes: report those, never the full count, and look for the calls. Raising the go.mod `go` directive is a decision, not routine: it forces anyone importing the module onto that version.
 
 Workflows can also pin Go tools, such as `go run golang.org/x/vuln/cmd/govulncheck@v1.8.0` or `go install ...@vX`. Compare each with its module's latest (`go list -m golang.org/x/vuln@latest`). Bumping these is routine.
 
@@ -27,7 +27,8 @@ Workflows can also pin Go tools, such as `go run golang.org/x/vuln/cmd/govulnche
 - `govulncheck ./...` - reports at symbol level, so it separates "your code calls the vulnerable function" from "the module is required but the bad code is never reached". `-show verbose` lists the unreached ones too.
 - outdated direct dependencies:
   `go list -u -m -f '{{if and .Update (not .Indirect)}}{{.Path}} {{.Version}} -> {{.Update.Version}}{{end}}' all`
-  plus any indirect module govulncheck flagged.
+  plus any indirect module govulncheck flagged, including one your own bump just brought in: check the govulncheck output after bumping for advisories that weren't there before.
+- newer majors: `go list -u` never crosses a major version, because a new major is a new module path. The fact sheet looks for the next `/vN` of each direct module, and prints any deprecation notice, which often names a new address (`use charm.land/bubbletea/v2 instead`). When the old line has stopped getting releases, say so. It skips `golang.org/x`, `gopkg.in` and `+incompatible` modules.
 
 **Severity:** the Go vulnerability database does not record severity, and plain govulncheck output shows only the GO- id. Get its aliases with `curl -s https://vuln.go.dev/ID/<GO-id>.json | jq .aliases`, then look up the GHSA:
 `gh api /advisories/<GHSA-id> --jq '{severity, cvss: .cvss_severities.cvss_v3.score, summary}'`
@@ -45,7 +46,7 @@ On top of the main skill's list:
 - **A reachable vulnerability:** govulncheck gives the call stack, with file:line.
 - **A `replace` directive** in go.mod.
 - **An `exclude`** in go.mod, or a dependency with a comment next to it.
-- **A retracted version:** `go list -m -u -retracted all`.
+- **A retracted version:** `go list -m -u -retracted all`. The reason is in the newest version's go.mod. Move to the newest version outside the retracted range that is past the cooldown.
 - **Raising the go.mod `go` directive.**
 
 ## Supply chain
