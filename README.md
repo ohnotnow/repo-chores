@@ -61,7 +61,7 @@ Anything specific to you or your team goes in the git-ignored `local/` folder. A
 .claude/skills/repo-chores/chores-facts.sh [--fresh] <project-folder>
 ```
 
-You can run it yourself. It prints labelled sections of facts (versions, pins, dates, advisories, which fixes need a major) and no verdicts. It changes nothing apart from a `git fetch`.
+You can run it yourself. It prints labelled sections of facts (versions, pins, dates, advisories, which fixes need a major, newer versions of pinned images) and no verdicts. It changes nothing apart from a `git fetch`.
 
 A check that can't run prints `COULD NOT CHECK` with the reason, and the summary at the end counts them. The skill treats each one as a finding.
 
@@ -78,7 +78,11 @@ It's written for the bash 3.2 that macOS ships. It's meant to work on Linux too,
 
 ## Contributing
 
-Fork it, add your own projects, and see what it makes of them. Feedback on what belongs in the shared playbooks and what's better left to local ones is very welcome. If you change the script, check it with `bash -n` and run it against a project or two (including one with nothing to report) before sending a pull request.
+This was built for me and my team, and made public so that other people can use it as a starting point. The best way to make it yours is to fork it, add your own projects, and change the playbooks to suit how you work.
+
+If the script gets something wrong, or you've found a case it doesn't handle, please [open an issue](https://github.com/ohnotnow/repo-chores/issues). The fact sheet's output for that section helps a lot, but check it for anything private first.
+
+If you change the script in your fork, check it with `bash -n` and run it against a project or two, including one with nothing to report.
 
 ## Licence
 
