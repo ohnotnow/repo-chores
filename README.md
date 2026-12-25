@@ -60,6 +60,10 @@ Once you're happy with how it treats a project, you can mark that project `Hands
 
 Releases go through `agent-release`, which works out the version, runs the project's checks itself and refuses anything that isn't a routine patch. It only handles Go projects on GitHub so far.
 
+## When you don't know the language
+
+`local/about-me.md` is a short note about which languages you know well and which you don't. Everyone who clones the repo has their own, and the skill asks if it needs to. For a language you're new to, it explains the terms, only asks questions you can answer without knowing the language, and has a second agent check the bigger decisions.
+
 ## Local playbooks
 
 Anything specific to you or your team goes in the git-ignored `local/` folder. A file in `local/playbooks/` with the same name as a shared playbook adds to it, and wins where they disagree. A file with a new name adds an ecosystem or a convention of your own: your own base images being exempt from digest pinning, say, or which git host is primary once an app is in production.

@@ -1042,6 +1042,17 @@ if [ -n "$HAS_RUST" ]; then
             say "cargo update --dry-run (routine: what Cargo.toml's ranges allow; nothing is written):"
             say "  $(grep -E '^[ ]*Locking' "$ULOG" | sed 's/^ *//')"
             say "  $(grep -cE '^[ ]*Updating [^ ]+ v' "$ULOG") to update, $(grep -cE '^[ ]*Adding ' "$ULOG") to add, $(grep -cE '^[ ]*Removing ' "$ULOG") to remove, $(grep -cE '^[ ]*Downgrading ' "$ULOG") to downgrade"
+            # A short cooldown lets releases through that a careful project would still
+            # wait for, so also count what is left when cargo waits a week.
+            WAIT_CFG='registry.global-min-publish-age="7 days"'
+            if [ "$RUST_AGE_DAYS" -lt 7 ] && grep -qE '^[ ]*Updating [^ ]+ v' "$ULOG" && ver_le 1.100.0 "$(rustc --version | awk '{print $2}')"; then
+                if capture cargo update --dry-run --verbose --config "$WAIT_CFG"; then
+                    WLOG="$TMPD/err"
+                    say "  the same, if cargo waited a week: $(grep -cE '^[ ]*Updating [^ ]+ v' "$WLOG") to update, $(grep -cE '^[ ]*Adding ' "$WLOG") to add, $(grep -cE '^[ ]*Downgrading ' "$WLOG") to downgrade"
+                else
+                    cant "cargo update --dry-run with a week's wait" "$ERR"
+                fi
+            fi
             say "  new crates it would bring in:"
             grep -E '^[ ]*Adding ' "$ULOG" | sed 's/^ *Adding //' | indent | indent
             say "  direct dependencies it would update:"

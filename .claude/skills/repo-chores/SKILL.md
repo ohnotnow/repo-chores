@@ -17,6 +17,19 @@ A line can carry a note after ` -- `. Notes are the user's known-knowns about th
 
 Work through the projects one at a time. Finish (or park) one before starting the next.
 
+### What the user knows
+
+`local/about-me.md` is the user's own note on which languages they know well and which they don't. Read it at the start of a run. Each person who clones this repo has their own. If it is missing, ask one short question the first time a run reaches a language they haven't mentioned ("How well do you know Rust and its tools?"), and write down what they say. Don't guess from the projects they own.
+
+For a language they know well, work as the rest of this file says. For one they don't, their "yes" can't catch your mistakes, so:
+
+- **Only ask what they can answer without knowing the language.** Say what would change for them or the app, what could go wrong, what waiting would cost, and which you'd choose. Not "`aws-lc-sys` is new, OK?" but "This makes builds slower and adds a C encryption library. The framework needs it, so I'd accept it. Waiting costs nothing."
+- **Settle the technical questions yourself, with evidence.** If the answer needs the language, find it out: the changelog, the source, a trial build. If you can't, say so and suggest leaving it.
+- **Explain each term in a plain sentence the first time it comes up in a session,** by comparison with something they know where that helps ("a crate is a Rust package, like a Composer package"). If a term isn't needed, leave it out.
+- **Check before you promise.** Work out what an update would really do, with the project's cooldown applied, before asking for a yes. If it turns out differently, say so plainly.
+- **Get a second opinion on the bigger things:** a major version of a framework or of something the app is built on, a crate or package you had to vet, or a fix that needed a workaround. Start a new agent, read-only, and give it the project's folder, the diff or plan, and the question "what is wrong with this, or missing?", without your reasoning. Tell the user what it found, and anything you disagree with.
+- **Never suggest `Hands-off: yes`,** however smoothly it has gone.
+
 ### History
 
 `local/history.md` is what earlier runs left behind: a section per project with the date of the last run, what was released, what the user decided, and what was filed. Read it at the start of a run. If it doesn't exist, create it at the end of the first project.
@@ -29,7 +42,7 @@ Work through the projects one at a time. Finish (or park) one before starting th
 
 ### Hands-off projects
 
-A project whose history says `Hands-off: yes` is one where the user trusts the run to get on with it, as they would a member of their team. Only the user can set that, and it is never the default: suggest it if a project keeps being routine, but don't write it until they agree. Every other project works as the rest of this file describes, with every finding settled first.
+A project whose history says `Hands-off: yes` is one where the user trusts the run to get on with it, as they would a member of their team. Only the user can set that, and it is never the default: suggest it if a project keeps being routine (and is in a language the user knows well), but don't write it until they agree. Every other project works as the rest of this file describes, with every finding settled first.
 
 For a hands-off project:
 

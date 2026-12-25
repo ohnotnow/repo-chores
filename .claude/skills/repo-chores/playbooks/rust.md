@@ -32,7 +32,7 @@ If neither is set, raise it once per run, not once per project. Cargo has no set
 
 ## What counts as routine
 
-Everything in the fact sheet's `cargo update --dry-run` block: versions that `Cargo.toml`'s ranges already allow. Two things in it are raised, not done quietly:
+Everything in the fact sheet's `cargo update --dry-run` block: versions that `Cargo.toml`'s ranges already allow. If the project has no cooldown of a week, the sheet also counts what would be left if cargo waited one. **Quote that number, not the bigger one,** when you plan to add a cooldown: in one project 46 updates became none. Two things in it are raised, not done quietly:
 
 - **New crates it would bring in.** A routine update can add crates the project never had, sometimes large ones (a C crypto library with its own build, say). List them when you present the routine batch.
 - **Direct dependencies with a release outside their range** need a `Cargo.toml` edit and are a major upgrade: "Raise, don't bump" in the main skill. Below 1.0 the middle number is the major one, so 0.40 to 0.41 counts. Read the changelog before deciding how much that matters: it is often small, and sometimes holds the security fixes.
