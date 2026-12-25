@@ -102,6 +102,17 @@ The first line of every project report names the playbooks loaded, local ones ma
 
 ## Before the projects: the machine
 
+**First, the tools every run needs:**
+
+```bash
+for t in git gh jq curl agent-commit agent-brancher; do command -v "$t" >/dev/null || echo "missing: $t"; done; gh auth status >/dev/null 2>&1 || echo "gh is not signed in"
+```
+
+- **`agent-commit` or `agent-brancher` missing:** say so before starting, and that they come from https://github.com/ohnotnow/agent-commit (its README has the install steps). Offer a choice: install them first, or do a report-only run, which checks every project and lists the findings but changes nothing. **Never fall back to plain git for branches or commits,** even if the user's settings would allow it: the previews those tools show are how the user keeps control. Don't install them yourself.
+- **`git`, `gh`, `jq` or `curl` missing, or `gh` not signed in:** stop and ask the user to sort it out. The fact sheet needs all of them.
+- `agent-release` is only for hands-off projects, so don't mention it unless there is one.
+- Other skills and tools this file names (`ait`, the changelog and golang skills) are optional. If one isn't there, do that part by hand, or put it in the report.
+
 Once per run, before any project, run the "Machine check" section of every playbook the run's projects need. If a tool is behind, stop and ask the user to update it, as the playbook says. Don't start the projects that need it until it is current.
 
 For a tool installed with Homebrew, the fact sheet compares three versions: the latest release, the one Homebrew has published, and the one this Mac's Homebrew knows about. Give the user the command it names. If the Mac's Homebrew is stale, `brew upgrade` on its own quietly installs an old version, so the command is `brew update` first. If Homebrew hasn't packaged the latest release yet, the choice is to wait or install it another way: that is the user's call. Upgrading one formula can move a library others share (a Rust upgrade once left node and libgit2 unable to start), so after any `brew upgrade`, ask the user to run `brew outdated` and upgrade what it lists before trusting the tools.
@@ -167,17 +178,23 @@ Workflows can also pin tool versions; the playbooks say how to check those.
 
 **GitLab CI.** If the project has a `.gitlab-ci.yml`, each `image:` (and `services:`) line should name a current tag pinned by digest, e.g. `docker:28@sha256:...`. A floating or frozen tag (`docker:stable`, `latest`) is a finding: check when Docker Hub last updated it, `curl -s https://hub.docker.com/v2/repositories/library/<image>/tags/<tag> | jq -r .last_updated` (for an image outside `library/`, use `<namespace>/<image>`). Images named by a variable (`$QA_IMAGE_NAME`) are the project's own builds: skip them.
 
+**Projects that deploy from GitLab.** GitHub may only be a mirror, so look at `git remote -v` and ask where pushes should go before giving any push commands. If a pipeline deploys the app, an urgent fix means a deploy, not a tag: ask "deploy today?".
+
 **Database images follow production.** A database service in CI, or in a stack file CI deploys, should match what that app runs in production, even when that is old (an end-of-life MySQL can be deliberate). Pinning its current tag by digest is routine; changing the engine or major version is a decision: ask the developer what the app's production database is.
 
 ### 5. Docker
 
-Dockerfiles, and CI images, should pin their base image by digest. Get the digest for a tag with `docker buildx imagetools inspect <image>:<tag>` (the `Digest:` line). A local playbook can exempt the user's own images.
+Dockerfiles, and CI images, should pin their base image by digest. Get the digest for a tag with `docker buildx imagetools inspect <image>:<tag>` (the `Digest:` line). The exception is a base image the team publishes itself: leaving it on a tag, so every app picks up rebuilds, is a reasonable choice. If you can't tell whose image it is, ask once and record the answer in the history. If the team's own image hasn't been updated for months, ask whether something has replaced it.
 
 A Dockerfile that copies the whole project folder (`COPY . ...`) needs a `.dockerignore` that keeps secrets out of the image: `.env`, plus whatever the playbooks name. CI usually builds from a clean checkout, where those files don't exist, but a build from the developer's own folder would bake them in. Compare it with `.gitignore`: a local-only file that looks like it holds secrets (`.env.production`, `.env.backup`, a key file) and isn't in `.dockerignore` is a finding. Not every `.env*` file, though: tracked ones such as a CI test config may be needed in the image.
 
 A digest that matches its tag only means the tag hasn't moved: the version can still be far behind. The fact sheet lists newer versions after NEWER, the newest in the same minor and major first, for images on Docker Hub. For one the project ships or runs, read the release notes for security fixes. Database images follow production, so a newer one there is only worth a mention.
 
 Stack and compose files that CI deploys (a QA or production stack) get the same digest check for each `image:`. Local development compose files (`compose.dev.yml` and the like) belong to the developer's tooling: leave them.
+
+**Keys passed as build arguments.** The fact sheet prints these as `credentials line:`. Build arguments can show up in build logs and in the image's history, so suggest Docker's build secrets (`RUN --mount=type=secret,...` in the Dockerfile, `--secret` on `docker build`). Look for a `RUN echo` that prints one, too: it is usually forgotten debugging. How much this matters depends on who can read those logs, so ask before calling it a security problem.
+
+**A project whose output is an image.** Its dependencies are the versions set at the top of its Dockerfile (`ARG ..._VERSION`) and in its build matrix. Compare each with the latest release. Within the same major version is routine; adding or dropping a language version is a decision. Only a build proves the change: ask the user to run one, and check every variant passes.
 
 The playbooks cover the build steps inside the Dockerfile.
 
