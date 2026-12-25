@@ -10,7 +10,7 @@ You start Claude in this repo and ask it to do the chores. It works through your
 
 Routine patch and minor bumps go through as one quiet batch. Anything that needs a decision is raised on its own, with the homework done first: a major version jump (which functions your code uses and what changed), a vulnerability your code actually reaches, or one in CISA's Known Exploited Vulnerabilities catalogue. For a major upgrade that needs real code changes, it can hand the findings to a separate named Claude Code session in that project.
 
-The push commands are printed for you to run.
+The push commands are printed for you to run, unless you've marked the project hands-off (see [Hands-off projects](#hands-off-projects)).
 
 ## What it covers
 
@@ -31,7 +31,7 @@ Every project also gets the general checks: GitHub Actions pinned by SHA with a 
 
 - [Claude Code](https://claude.com/claude-code)
 - `git`, `jq`, `curl`, and the GitHub CLI `gh`, logged in
-- `agent-brancher` and `agent-commit` from [agent-commit](https://github.com/ohnotnow/agent-commit). The skill makes its branches and commits with these, so every change is previewed before it happens.
+- `agent-brancher` and `agent-commit` from [agent-commit](https://github.com/ohnotnow/agent-commit). The skill makes its branches and commits with these, so every change is previewed before it happens. `agent-release`, from the same place, is only needed for hands-off projects.
 - For each ecosystem you use:
   - Go: `go` and `govulncheck`
   - Laravel: [bothy](https://github.com/ohnotnow/bothy) or [lando](https://lando.dev/) for running Composer inside the app's container
@@ -50,6 +50,14 @@ claude
 ```
 
 Then ask for the chores. On the first run it asks which projects to look after and writes their folders to `local/projects.md`, one path per line. A line can carry a note after ` -- ` for things you already know about that project, such as a flagged library the code never calls. Known findings are then reported in a line instead of being raised again.
+
+## Hands-off projects
+
+The skill keeps a git-ignored `local/history.md`: when each project was last done, what you decided, and what was filed, so you aren't asked the same thing twice. You can read and edit it.
+
+Once you're happy with how it treats a project, you can mark that project `Hands-off: yes` there. Routine updates are then done and released without asking, bigger things are filed in the project's [ait](https://github.com/ohnotnow/agent-issue-tracker) tracker, and you get one summary at the end. It still stops for anything unusual: a failed check, a first visit, an actively exploited vulnerability, or a choice that's yours to make.
+
+Releases go through `agent-release`, which works out the version, runs the project's checks itself and refuses anything that isn't a routine patch. It only handles Go projects on GitHub so far.
 
 ## Local playbooks
 
@@ -71,7 +79,7 @@ It's written for the bash 3.2 that macOS ships. It's meant to work on Linux too,
 
 ## What it won't do
 
-- Push, or merge without your say-so (`agent-brancher finish` previews the merge and needs a token)
+- Push or merge without your say-so, unless you've marked the project hands-off
 - Run lock-file commands (`composer update`, `npm update`, `uv lock --upgrade-package ...`) without asking first
 - Start or stop your local stacks, or migrate, seed or wipe a database
 - Read `.env` or `auth.json` files

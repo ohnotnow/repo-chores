@@ -17,6 +17,37 @@ A line can carry a note after ` -- `. Notes are the user's known-knowns about th
 
 Work through the projects one at a time. Finish (or park) one before starting the next.
 
+### History
+
+`local/history.md` is what earlier runs left behind: a section per project with the date of the last run, what was released, what the user decided, and what was filed. Read it at the start of a run. If it doesn't exist, create it at the end of the first project.
+
+- **Its main job is to stop you asking twice.** A finding the history says was decided or filed gets at most one line ("bubbletea v2: filed as aec-oqlrK"), unless something has changed since: a new advisory, the old line dying, the filed issue closed. Then raise it as new, and say what changed.
+- **Record what the user decided and why, not rules of your own.** Write down what was said, with the date. A casual "ok" to one bump is not a policy.
+- **Don't record what git already knows** beyond the last release: no lists of versions or commits.
+- **It doesn't change the checks.** A project that has always been fine gets the same checks as one you've never seen.
+- Update a project's section when you finish it, not at the end of the run, so an interrupted run leaves a true record.
+
+### Hands-off projects
+
+A project whose history says `Hands-off: yes` is one where the user trusts the run to get on with it, as they would a member of their team. Only the user can set that, and it is never the default: suggest it if a project keeps being routine, but don't write it until they agree. Every other project works as the rest of this file describes, with every finding settled first.
+
+For a hands-off project:
+
+- **Just do it:** patch and minor bumps, language and Actions versions (Actions majors too, once you've read the release notes and nothing in them affects the workflow), CHANGELOG, commits, the merge, and a patch release. No need to ask first. It goes in the closing summary.
+- **Do the release, file the rest:** a major version of a library, odd code, anything that needs real thought. Do the homework in "Raise, don't bump", write it up in the project's `ait` as an issue a stranger could act on, and record the id in the history. Look for an existing issue first (`ait search`), so nothing is filed twice. If the project has no `ait` database, don't create one: put it in the summary instead.
+- **Stop and ask, for that project only** (carry on with the others):
+  - it is your first visit: there is no history for it
+  - a check, a test or the build fails, or `agent-release` refuses or asks for the owner
+  - the release would change more than housekeeping files
+  - something is in CISA's Known Exploited catalogue, or fixing a reachable high or critical vulnerability needs more than a routine bump
+  - it needs the user's hands, such as trying the app or restarting a service
+  - it is about how the user wants to run things, not about code: GitHub settings, who can contribute, public wording. You will feel sure about some of these and be wrong. Ask once, then record the answer.
+- **Stop the whole run** if a release fails (`agent-release` exits 3). The same change is probably about to go into the next project. Never delete or move the tag.
+
+Releases go through `agent-release`: `agent-release patch` for a release, `agent-release push` for a change that doesn't earn a CHANGELOG entry. Read the preview before confirming. If it isn't installed, or the user's settings block it, do everything up to the merge and print the commands in the summary instead. Don't look for another way to push. Pass `--owner-approved` only after the user has said yes to that release in this conversation.
+
+Close the run with one short summary: how many were released, what is waiting for the user, and what is new in the trackers. Then one line per project. Nothing from the history that hasn't changed.
+
 ## Playbooks
 
 The language-specific steps live in playbooks, one file per ecosystem. The shared ones are in this skill's `playbooks/` folder. Load one for each manifest a project has:
@@ -45,14 +76,14 @@ The first line of every project report names the playbooks loaded, local ones ma
 - **Bump everything.** Every dependency with a newer version gets bumped, whether or not the vulnerable code is reachable.
 - **Urgency decides when to release, not whether to bump.** A high or critical vulnerability that the code actually reaches means "tag a patch release today". Everything else can wait for the end of the project's chores.
 - **Leave nothing under "Unreleased".** In a project that releases by tag, a chores run that earns a CHANGELOG entry ends in a patch tag that day. Entries left for "the next release" turn into mystery changes a month later, and a workflow change is only proven when a release runs. Section 7 says what earns an entry.
-- **Settle every finding before changing anything.** After the read-only checks, the user sees every finding in one short list and decides each one: do it now, file it in the project's tracker, or leave it. Only then does a branch get started. Findings go to the user directly, never into another session or a tracker of your own.
+- **Settle every finding before changing anything,** except in a hands-off project (above). After the read-only checks, the user sees every finding in one short list and decides each one: do it now, file it in the project's tracker, or leave it. Only then does a branch get started. Findings go to the user directly, never into another session or a tracker of your own.
 - **Routine work in one quiet batch, decisions one at a time.** Patch and minor bumps that pass the playbook's checks (tests, build, vulnerability scan) are reported as a single line. Anything in "Raise, don't bump" below is a separate conversation, with the homework done first.
 - **Never report a bump you haven't verified locally.**
 - **Prove every change before it merges.** Anything only a release run can prove (workflow and Actions changes) goes in the same release as the rest, never after it. When several projects get the same workflow change, ask the user to release one first and check it passes. Never change how a project's CI or release works to make up for your own ordering mistakes.
-- **Nothing new at the end.** The closing message only contains things the user has already seen and settled. Mentioning something in passing inside a long reply does not count as raising it. If you find something new while working, stop and raise it on its own, as a question, before going on.
+- **Nothing new at the end.** The closing message only contains things the user has already seen and settled. Mentioning something in passing inside a long reply does not count as raising it. If you find something new while working, stop and raise it on its own, as a question, before going on. (In a hands-off project, new findings follow its three lists instead, and the summary is where the user first hears of them.)
 - **Keep messages short:** what happened, what you are asking, one question.
 - **Changes go on a branch, never straight onto main/master.** The user's flow is: `agent-brancher start` a short-lived branch, commit with `agent-commit`, then `agent-brancher finish` to fast-forward it back. Don't skip the branch because the change looks small.
-- **Other git writes belong to the user.** Apart from `agent-brancher` and `agent-commit`: no raw git commit, stash, checkout, switch, reset, tag or push unless the user asks for that specific action. Their setup blocks most git writes anyway, and `git push` is always denied to you: print the push commands for the user instead.
+- **Other git writes belong to the user.** Apart from `agent-brancher` and `agent-commit`, and `agent-release` in a hands-off project: no raw git commit, stash, checkout, switch, reset, tag or push unless the user asks for that specific action. Their setup blocks most git writes anyway, and `git push` is always denied to you: print the push commands for the user instead.
 - **Commands for the user to run start with `cd <project> &&`.** This session runs from the repo-chores folder, so a bare `! bothy ...` typed at the prompt runs in the wrong place.
 
 ## Before the projects: the machine
@@ -87,7 +118,7 @@ Every check below is read-only and fine to run from any branch.
 
 Only once every finding is settled (see "Report"), `agent-brancher start chores-<YYYY-MM-DD>` from the default branch (or work on the user's working branch, if they said so above). Never reuse a branch name within a run: a second branch the same day is `chores-<YYYY-MM-DD>-2`. Before every edit, check you are still on that branch with a clean or chores-only tree (`git branch --show-current`, `git status --short`). If not, stop and say so.
 
-Offer to commit in sensible groups (dependencies, toolchain, Actions, supply-chain settings, CHANGELOG), and only commit once the user says yes, with `agent-commit`, naming each file. When the user is happy, `agent-brancher finish` previews the merge back and prints a token; `finish --yes TOKEN` does it.
+Offer to commit in sensible groups (dependencies, toolchain, Actions, supply-chain settings, CHANGELOG), and only commit once the user says yes (already given in a hands-off project), with `agent-commit`, naming each file. When the user is happy, `agent-brancher finish` previews the merge back and prints a token; `finish --yes TOKEN` does it.
 
 ### 2. The playbooks
 
@@ -186,7 +217,8 @@ Then:
    **Use AskUserQuestion for choices with obvious options:** the routine list (a multi-select of which to do now), lock-file commands ("Is it OK if I run these?"), commit groups and the `agent-brancher finish` confirmation. Keep each question readable on its own, since the dialog can hide what came before it. Don't use it to open a "Raise, don't bump" item: those start as a conversation, because the best answers are often not one of the options. Offer a picker at the end of one only once the choices are clear.
 2. Start the branch (see "Making changes"), do the agreed work, verify it, and report the result in a line.
 3. Offer to commit in sensible groups with `agent-commit`, CHANGELOG entry included, then offer `agent-brancher finish`.
-4. Close with one short message: what changed, the suggested tag, and the commands for the user to run, default branch first:
+4. Update the project's section in `local/history.md`.
+5. Close with one short message: what changed, the suggested tag, and the commands for the user to run, default branch first:
 
    ```
    git push origin <default>
