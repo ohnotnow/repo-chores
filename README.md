@@ -2,11 +2,11 @@
 
 A Claude Code skill that does the routine maintenance on your repositories: toolchain versions, vulnerable and outdated dependencies, GitHub Actions pins, supply-chain settings, Dependabot, and CHANGELOG and tags.
 
-> **Treat with caution.** This is a new project. So far it has only been run on one developer's (fairly varied) projects: Laravel apps on bothy and lando, Go CLIs, Python projects managed with uv, a couple of macOS apps in Swift, and one in Rust. Read the skill and the script before you let an agent loose with them, as you should with any agent skill you find on GitHub.
+> **Treat with caution.** This is a new project. So far it has only been run on one developer's (fairly varied) projects: Laravel apps on bothy and lando, Go CLIs, Python projects managed with uv, a couple of macOS apps in Swift, and one in Rust. Read the skill and the script before you let an agent loose with them.
 
 ## What it does
 
-You start Claude in this repo and ask it to do the chores. It works through your projects one at a time. For each one it runs a read-only fact sheet script, judges the results with the playbook for each ecosystem the project uses, and shows you every finding in one short list. You decide each one: do it now, file it, or leave it. Only then does it start a branch, make the agreed changes, run the tests and offer to commit.
+Start Claude (other agents are available) in this repo and ask it to do the chores. It works through your projects one at a time. For each one it runs a read-only fact sheet script, judges the results with the playbook for each ecosystem the project uses, and shows you every finding in one short list. You decide each one: do it now, file it, or leave it. Only then does it start a branch, make the agreed changes, run the tests and offer to commit.
 
 Routine patch and minor bumps go through as one quiet batch. Anything that needs a decision is raised on its own, with the homework done first: a major version jump (which functions your code uses and what changed), a vulnerability your code actually reaches, or one in CISA's Known Exploited Vulnerabilities catalogue. For a major upgrade that needs real code changes, it can hand the findings to a separate named Claude Code session in that project.
 
@@ -62,7 +62,7 @@ Releases go through `agent-release`, which works out the version, runs the proje
 
 ## When you don't know the language
 
-`local/about-me.md` is a short note about which languages you know well and which you don't. Everyone who clones the repo has their own, and the skill asks if it needs to. For a language you're new to, it explains the terms, only asks questions you can answer without knowing the language, and has a second agent check the bigger decisions.
+`local/about-me.md` is a short note about which languages you know well and which you don't. Everyone who clones the repo has their own, and the skill asks if it needs to. For a language you're new to, it explains the terms, only asks questions you can answer without deeply knowing the language, and has a second agent check the bigger decisions.
 
 ## Local playbooks
 
